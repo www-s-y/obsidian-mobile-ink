@@ -44,6 +44,16 @@ type PdfPage = {
 };
 
 const COLORS = ["#111111", "#f5f5f5", "#2f6fed", "#e2453c", "#e0a400", "#2e9e5b", "#8b5cf6", "#ffd54a"];
+const COLOR_NAMES: Record<string, string> = {
+  "#111111": "黑色",
+  "#f5f5f5": "白色",
+  "#2f6fed": "蓝色",
+  "#e2453c": "红色",
+  "#e0a400": "橙黄",
+  "#2e9e5b": "绿色",
+  "#8b5cf6": "紫色",
+  "#ffd54a": "荧光黄"
+};
 const PAGE_GAP = 16;
 
 export class InkView extends FileView {
@@ -777,6 +787,11 @@ export class InkView extends FileView {
 
   private buildToolbar(): void {
     this.toolbarEl.empty();
+    this.colorLabelEl = null;
+    this.widthRange = null;
+    this.widthLabel = null;
+    this.zoomLabel = null;
+    this.pageLabel = null;
 
     const toolsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-tools" });
     const toolGroup = toolsRow.createDiv({ cls: "mia-group" });
@@ -803,13 +818,16 @@ export class InkView extends FileView {
     addTool("eraser", "eraser", "橡皮（整笔擦除）", "橡皮");
 
     const colorGroup = toolsRow.createDiv({ cls: "mia-group mia-colors" });
-    colorGroup.createSpan({ cls: "mia-group-label", text: "颜色" });
+    this.colorLabelEl = colorGroup.createSpan({ cls: "mia-group-label", text: "颜色" });
     for (const color of COLORS) {
+      const name = COLOR_NAMES[color] ?? color;
       const btn = colorGroup.createEl("button", {
         cls: "mia-color",
-        attr: { type: "button", "aria-label": `颜色 ${color}` }
+        attr: { type: "button", "aria-label": `颜色 ${name}`, title: name }
       });
       btn.style.setProperty("--swatch", color);
+      btn.style.backgroundColor = color;
+      btn.style.backgroundImage = "none";
       btn.dataset.color = color;
       btn.addEventListener("click", (event) => {
         event.preventDefault();
@@ -1417,6 +1435,7 @@ export class InkView extends FileView {
 
   private widthRange: HTMLInputElement | null = null;
   private widthLabel: HTMLElement | null = null;
+  private colorLabelEl: HTMLElement | null = null;
   private zoomLabel: HTMLElement | null = null;
   private pageLabel: HTMLElement | null = null;
 
@@ -1466,7 +1485,12 @@ export class InkView extends FileView {
           ? el.dataset.color === this.toolState.highlighterColor
           : el.dataset.color === this.toolState.color;
       el.toggleClass("is-active", active);
+      el.setAttribute("aria-pressed", active ? "true" : "false");
     });
+
+    if (this.colorLabelEl) {
+      this.colorLabelEl.setText(this.toolState.tool === "highlighter" ? "高亮色" : "颜色");
+    }
 
     this.toolbarEl.querySelectorAll<HTMLElement>("[data-select]").forEach((el) => {
       el.toggleClass("is-active", this.lookupMode);

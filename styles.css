@@ -215,6 +215,7 @@
 
 .mia-row {
   display: flex;
+  max-width: 100%;
   align-items: center;
   justify-content: center;
   gap: 2px;
@@ -297,22 +298,31 @@
 }
 
 .mia-colors {
-  gap: 4px;
+  gap: 6px;
+  flex: 0 0 auto;
 }
 
 .mia-color {
+  flex: 0 0 28px;
   width: 28px;
   height: 28px;
+  min-width: 28px;
   padding: 0;
+  border: none;
   border-radius: 50%;
-  border: 2px solid transparent;
-  background: var(--swatch, #111111);
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
+  background-color: var(--swatch, #111111);
+  background-image: none;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
   cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 
 .mia-color.is-active {
-  border-color: var(--text-normal);
+  box-shadow:
+    0 0 0 2px var(--background-secondary),
+    0 0 0 4px var(--interactive-accent),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  transform: scale(1.08);
 }
 
 .mia-width {
@@ -364,8 +374,10 @@
   }
 
   .mia-color {
+    flex: 0 0 26px;
     width: 26px;
     height: 26px;
+    min-width: 26px;
   }
 
   .mia-toolbar {
@@ -404,8 +416,10 @@ body.is-mobile .mia-page-label {
 }
 
 body.is-mobile .mia-color {
-  width: 26px;
-  height: 26px;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
 }
 
 /* Lookup / translation modal */
