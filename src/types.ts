@@ -17,6 +17,10 @@ export type MdAnchor = {
   /** offset from the block's top-left corner, layout px */
   dx: number;
   dy: number;
+  /** first characters of the block text, used when the fingerprint changes */
+  quote?: string;
+  /** block tag name, narrows the text fallback */
+  tag?: string;
 };
 
 export type Stroke = {
@@ -39,6 +43,8 @@ export type MdBlock = {
   top: number;
   width: number;
   height: number;
+  /** normalized text, first 180 chars */
+  text: string;
 };
 
 export type SerializedStroke = {
@@ -47,7 +53,7 @@ export type SerializedStroke = {
   c: string;
   w: number;
   p: number;
-  a?: [string, string, number, number];
+  a?: [string, string, number, number, string?, string?];
   d: number[];
 };
 

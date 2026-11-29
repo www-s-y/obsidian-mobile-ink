@@ -32,7 +32,6 @@
   margin: 0 auto;
   min-height: 100%;
   background: var(--background-primary);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 .mia-bg {
@@ -78,8 +77,11 @@
   position: absolute;
   left: 0;
   background: #ffffff;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
   overflow: hidden;
+}
+
+.mia-pdf-page.is-rendered {
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
 }
 
 .mia-pdf-canvas {
@@ -120,7 +122,8 @@
   text-align: center;
   color: var(--text-muted);
   font-size: 14px;
-  z-index: 60;
+  z-index: 45;
+  pointer-events: none;
   background: var(--background-primary);
 }
 
@@ -146,7 +149,7 @@
   align-items: center;
   justify-content: center;
   gap: 2px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 .mia-row-actions {
@@ -201,8 +204,8 @@
 }
 
 .mia-color {
-  width: 25px;
-  height: 25px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border-radius: 50%;
   border: 2px solid transparent;
@@ -256,8 +259,8 @@
   }
 
   .mia-color {
-    width: 22px;
-    height: 22px;
+    width: 26px;
+    height: 26px;
   }
 
   .mia-toolbar {

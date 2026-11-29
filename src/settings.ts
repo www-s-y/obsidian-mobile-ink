@@ -37,6 +37,7 @@ export class MobileInkSettingTab extends PluginSettingTab {
         toggle.setValue(this.plugin.settings.allowFingerDrawing).onChange(async (value) => {
           this.plugin.settings.allowFingerDrawing = value;
           await this.plugin.saveSettings();
+          this.plugin.applySettingsToViews();
         })
       );
 
@@ -79,6 +80,7 @@ export class MobileInkSettingTab extends PluginSettingTab {
           .onChange(async (value) => {
             this.plugin.settings.eraserRadius = value;
             await this.plugin.saveSettings();
+            this.plugin.applySettingsToViews();
           })
       );
 

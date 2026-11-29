@@ -1,4 +1,4 @@
-import { Point, Stroke } from "../types";
+import { Stroke } from "../types";
 
 export type Bounds = { left: number; top: number; right: number; bottom: number };
 
@@ -161,13 +161,4 @@ export function hitStroke(stroke: Stroke, x: number, y: number, radius: number):
     }
   }
   return false;
-}
-
-export function pointFromPointer(event: PointerEvent, rect: DOMRect, zoom: number): Point {
-  return {
-    x: (event.clientX - rect.left) / zoom,
-    y: (event.clientY - rect.top) / zoom,
-    p: event.pointerType === "pen" ? event.pressure : 0.5,
-    t: 0
-  };
 }

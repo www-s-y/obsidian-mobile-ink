@@ -29,6 +29,19 @@ export default class MobileInkPlugin extends Plugin {
       }
     });
 
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file) => {
+        if (!(file instanceof TFile)) return;
+        if (file.extension !== "md" && file.extension !== "pdf") return;
+        menu.addItem((item) =>
+          item
+            .setTitle("用手写标注打开")
+            .setIcon("pencil")
+            .onClick(() => void this.openInk(file))
+        );
+      })
+    );
+
     this.addSettingTab(new MobileInkSettingTab(this.app, this));
   }
 
@@ -42,6 +55,13 @@ export default class MobileInkPlugin extends Plugin {
 
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
+  }
+
+  applySettingsToViews(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_INK)) {
+      const view = leaf.view;
+      if (view instanceof InkView) view.applySettings();
+    }
   }
 
   async openInkForActiveFile(): Promise<void> {

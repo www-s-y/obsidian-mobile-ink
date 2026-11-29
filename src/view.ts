@@ -28,10 +28,11 @@ type PdfPage = {
   baseScale: number;
   rendered: boolean;
   rendering: boolean;
+  renderToken: number;
   task: any;
 };
 
-const COLORS = ["#111111", "#2f6fed", "#e2453c", "#e0a400", "#2e9e5b", "#8b5cf6", "#ffd54a"];
+const COLORS = ["#111111", "#f5f5f5", "#2f6fed", "#e2453c", "#e0a400", "#2e9e5b", "#8b5cf6", "#ffd54a"];
 const PAGE_GAP = 16;
 
 export class InkView extends FileView {
@@ -57,15 +58,20 @@ export class InkView extends FileView {
   private orphans = 0;
 
   private isPdf = false;
+  private lastKind: "md" | "pdf" | null = null;
   private pdfDoc: any = null;
   private pdfPages: PdfPage[] = [];
   private pdfScrollRaf = 0;
+  private renderFailed = false;
 
+  private currentFile: TFile | null = null;
   private loadToken = 0;
   private saveTimer: number | null = null;
   private savePending = false;
   private saveFailed = false;
-  private destroyed = false;
+  private saving = false;
+  private savePromise: Promise<void> | null = null;
+  private saveAgain = false;
 
   constructor(leaf: WorkspaceLeaf, plugin: MobileInkPlugin) {
     super(leaf);
@@ -87,7 +93,8 @@ export class InkView extends FileView {
   }
 
   getDisplayText(): string {
-    return this.file ? `Ink: ${this.file.basename}` : "Ink";
+    const file = this.currentFile ?? this.file;
+    return file ? `Ink: ${file.basename}` : "Ink";
   }
 
   getIcon(): string {
@@ -98,12 +105,33 @@ export class InkView extends FileView {
     return extension === "md" || extension === "pdf";
   }
 
+  applySettings(): void {
+    this.toolState.allowFinger = this.plugin.settings.allowFingerDrawing;
+    this.toolState.eraserRadius = this.plugin.settings.eraserRadius;
+    this.toolState.highlighterWidth = this.plugin.settings.highlighterWidth;
+    this.updateToolbar();
+  }
+
   onOpen(): Promise<void> {
+    let resizeTimer: number | null = null;
     this.registerDomEvent(document, "visibilitychange", () => {
       if (document.visibilityState === "hidden") void this.saveNow();
     });
     this.registerDomEvent(window, "pagehide", () => {
       void this.saveNow();
+    });
+    this.registerDomEvent(window, "resize", () => {
+      if (this.isPdf) this.queuePdfSync();
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        const file = this.currentFile;
+        if (!file) return;
+        const nextWidth = this.measureWidth();
+        if (Math.abs(nextWidth - this.pageWidth) > 24) {
+          void this.onLoadFile(file);
+        }
+      }, 450);
     });
     return Promise.resolve();
   }
@@ -112,13 +140,15 @@ export class InkView extends FileView {
     await super.onLoadFile(file);
     this.loadToken++;
     const token = this.loadToken;
-    await this.flushSave();
+    await this.flushSave(this.currentFile);
+    this.currentFile = file;
     this.destroyEngine();
     this.disposePdf();
     this.blocks = [];
     this.orphans = 0;
     this.zoom = 1;
     this.saveFailed = false;
+    this.renderFailed = false;
 
     this.contentEl.empty();
     this.contentEl.addClass("mia-view");
@@ -126,6 +156,15 @@ export class InkView extends FileView {
     await nextFrame();
 
     this.isPdf = file.extension === "pdf";
+    const kind = this.isPdf ? "pdf" : "md";
+    if (this.lastKind !== kind) {
+      this.toolState.color = this.isPdf
+        ? "#111111"
+        : document.body.classList.contains("theme-dark")
+          ? "#f5f5f5"
+          : "#111111";
+      this.lastKind = kind;
+    }
     this.pageWidth = this.measureWidth();
     this.pageEl.style.width = `${this.pageWidth}px`;
 
@@ -144,6 +183,7 @@ export class InkView extends FileView {
       return;
     }
     if (token !== this.loadToken) return;
+    if (this.renderFailed) return;
 
     this.tiles = new TileLayer(this.tilesEl, () => this.engine?.strokes ?? []);
     this.tiles.setMetrics(this.metrics);
@@ -174,7 +214,9 @@ export class InkView extends FileView {
   }
 
   async onUnloadFile(file: TFile): Promise<void> {
-    await this.flushSave();
+    this.loadToken++;
+    await this.flushSave(this.currentFile);
+    this.currentFile = null;
     this.destroyEngine();
     this.disposePdf();
     this.contentEl.removeClass("mia-view");
@@ -182,7 +224,7 @@ export class InkView extends FileView {
   }
 
   onunload(): void {
-    this.destroyed = true;
+    this.loadToken++;
     void this.saveNow();
     this.destroyEngine();
     this.disposePdf();
@@ -205,8 +247,10 @@ export class InkView extends FileView {
   }
 
   private measureWidth(): number {
-    const available = this.scrollEl.clientWidth - 24;
-    return Math.max(320, Math.min(760, available || 720));
+    if (!this.scrollEl) return this.pageWidth || 760;
+    const available = this.scrollEl.clientWidth;
+    if (available < 200) return this.pageWidth || 760;
+    return Math.max(320, Math.min(760, available - 24));
   }
 
   private showStatus(text: string): void {
@@ -215,61 +259,90 @@ export class InkView extends FileView {
   }
 
   private async renderMarkdown(file: TFile, token: number): Promise<void> {
-    this.bgEl.addClass("markdown-reading-view", "markdown-preview-view", "markdown-rendered");
+    const bgEl = this.bgEl;
+    const pageEl = this.pageEl;
+    bgEl.addClass("markdown-preview-view", "markdown-rendered");
     const markdown = await this.app.vault.cachedRead(file);
-    await MarkdownRenderer.render(this.app, markdown, this.bgEl, file.path, this);
+    await MarkdownRenderer.render(this.app, markdown, bgEl, file.path, this);
     if (token !== this.loadToken) return;
+
+    const blockTaskToggle = (event: Event): void => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('input[type="checkbox"]')) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    bgEl.addEventListener("pointerdown", blockTaskToggle, true);
+    bgEl.addEventListener("click", blockTaskToggle, true);
 
     await nextFrame();
     await nextFrame();
-    await waitForImages(this.bgEl);
+    await waitForImages(bgEl);
     try {
       await document.fonts.ready;
     } catch {
       /* ignore */
     }
     await nextFrame();
+    if (token !== this.loadToken) return;
 
-    const height = Math.max(640, Math.ceil(this.bgEl.scrollHeight));
-    this.pageEl.style.height = `${height}px`;
+    const height = Math.max(640, Math.ceil(bgEl.scrollHeight));
+    pageEl.style.height = `${height}px`;
     this.metrics = { width: this.pageWidth, height };
-    this.blocks = buildBlocks(this.bgEl, this.pageEl, this.zoom);
+    this.blocks = buildBlocks(bgEl, pageEl, this.zoom);
   }
 
   private async renderPdf(file: TFile, token: number): Promise<void> {
-    this.bgEl.addClass("mia-pdf-bg");
+    const bgEl = this.bgEl;
+    const pageEl = this.pageEl;
+    bgEl.addClass("mia-pdf-bg");
+    this.showStatus("正在解析 PDF…");
     let pdfjs: any;
     try {
       pdfjs = await loadPdfJs();
     } catch (error) {
-      this.showStatus("当前 Obsidian 版本无法加载 PDF 引擎，请升级到 1.8 以上。");
+      if (token === this.loadToken) {
+        this.renderFailed = true;
+        this.showStatus("当前 Obsidian 版本无法加载 PDF 引擎，请升级到 1.8 以上。");
+      }
       console.error("[mobile-ink] loadPdfJs failed", error);
       return;
     }
+    if (token !== this.loadToken) return;
 
     const data = new Uint8Array(await this.app.vault.readBinary(file));
+    if (token !== this.loadToken) return;
     const doc = await pdfjs.getDocument({
       data,
       isEvalSupported: false,
-      useWorkerFetch: false
+      cMapUrl: "/lib/pdfjs/cmaps/",
+      cMapPacked: true,
+      standardFontDataUrl: "/lib/pdfjs/standard_fonts/"
     }).promise;
     if (token !== this.loadToken) {
       void doc.destroy();
       return;
     }
-    this.pdfDoc = doc;
 
     const pages: PdfPage[] = [];
     let top = 0;
     for (let i = 1; i <= doc.numPages; i++) {
-      if (token !== this.loadToken) return;
+      if (token !== this.loadToken) {
+        void doc.destroy();
+        return;
+      }
       const page = await doc.getPage(i);
+      if (token !== this.loadToken) {
+        void doc.destroy();
+        return;
+      }
       const base = page.getViewport({ scale: 1 });
       const scale = this.pageWidth / Math.max(1, base.width);
       const viewport = page.getViewport({ scale });
       const height = Math.ceil(viewport.height);
 
-      const el = this.bgEl.createDiv({ cls: "mia-pdf-page" });
+      const el = bgEl.createDiv({ cls: "mia-pdf-page" });
       el.style.top = `${top}px`;
       el.style.width = `${this.pageWidth}px`;
       el.style.height = `${height}px`;
@@ -288,6 +361,7 @@ export class InkView extends FileView {
         baseScale: scale,
         rendered: false,
         rendering: false,
+        renderToken: 0,
         task: null
       });
 
@@ -295,15 +369,26 @@ export class InkView extends FileView {
       if (i % 10 === 0) await nextFrame();
     }
 
-    this.pdfPages = pages;
+    if (token !== this.loadToken) {
+      void doc.destroy();
+      return;
+    }
+
     const totalHeight = Math.max(640, top);
-    this.pageEl.style.height = `${totalHeight}px`;
+    this.pdfDoc = doc;
+    this.pdfPages = pages;
+    pageEl.style.height = `${totalHeight}px`;
     this.metrics = {
       width: this.pageWidth,
       height: totalHeight,
       pageTops: pages.map((p) => p.top),
       pageHeights: pages.map((p) => p.height)
     };
+
+    if (this.statusEl) {
+      this.statusEl.remove();
+      this.statusEl = null;
+    }
 
     this.syncPdfPages();
   }
@@ -340,7 +425,14 @@ export class InkView extends FileView {
   private async renderPdfPage(item: PdfPage): Promise<void> {
     if (item.rendered || item.rendering) return;
     item.rendering = true;
-    const dpr = Math.min((window.devicePixelRatio || 1) * Math.min(this.zoom, 2), 2.5);
+    const token = ++item.renderToken;
+    let dpr = Math.min((window.devicePixelRatio || 1) * Math.min(this.zoom, 2), 2.5);
+    const maxDimension = 4096;
+    if (item.height * dpr > maxDimension) dpr = maxDimension / item.height;
+    const pixelBudget = 8_000_000;
+    const area = item.width * item.height * dpr * dpr;
+    if (area > pixelBudget) dpr = Math.sqrt(pixelBudget / (item.width * item.height));
+    dpr = Math.max(0.75, dpr);
     const viewport = item.page.getViewport({ scale: item.baseScale * dpr });
     item.canvas.width = Math.max(1, Math.round(viewport.width));
     item.canvas.height = Math.max(1, Math.round(viewport.height));
@@ -350,20 +442,29 @@ export class InkView extends FileView {
       return;
     }
 
+    let task: any = null;
     try {
-      item.task = item.page.render({ canvasContext: ctx, viewport, intent: "display" });
-      await item.task.promise;
+      task = item.page.render({ canvasContext: ctx, viewport, intent: "display" });
+      item.task = task;
+      await task.promise;
+      if (token !== item.renderToken || item.canvas.width <= 1) return;
       item.rendered = true;
       item.el.addClass("is-rendered");
     } catch (error) {
-      console.error("[mobile-ink] pdf page render failed", item.num, error);
+      if (token === item.renderToken) {
+        console.error("[mobile-ink] pdf page render failed", item.num, error);
+      }
     } finally {
-      item.rendering = false;
-      item.task = null;
+      if (item.task === task) {
+        item.task = null;
+        item.rendering = false;
+      }
     }
   }
 
   private releasePdfPage(item: PdfPage): void {
+    item.renderToken++;
+    item.rendering = false;
     if (item.task) {
       try {
         item.task.cancel();
@@ -430,7 +531,10 @@ export class InkView extends FileView {
 
   private restoreStrokes(saved: InkFile | null): Stroke[] {
     if (!saved) return [];
-    const strokes = deserializeStrokes(saved.strokes);
+    let strokes = deserializeStrokes(saved.strokes);
+    if (this.isPdf) {
+      strokes = strokes.filter((stroke) => stroke.page <= 0 || stroke.page <= this.pdfPages.length);
+    }
     const sx = this.pageWidth / (saved.pageWidth || this.pageWidth);
     const oldTops = saved.pageTops ?? [];
     const oldHeights = saved.pageHeights ?? [];
@@ -490,24 +594,31 @@ export class InkView extends FileView {
     }, 700);
   }
 
-  private async flushSave(): Promise<void> {
+  private async flushSave(target: TFile | null = this.currentFile): Promise<void> {
     if (this.saveTimer !== null) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    await this.saveNow();
+    while (this.saving && this.savePromise) {
+      await this.savePromise;
+    }
+    this.saveAgain = false;
+    await this.saveNow(target);
   }
 
-  private async saveNow(): Promise<void> {
-    if (this.destroyed && !this.engine) return;
-    if (!this.engine || !this.file) return;
+  private async saveNow(target: TFile | null = this.currentFile): Promise<void> {
+    if (!this.engine || !target) return;
     if (!this.savePending && this.saveTimer === null) return;
+    if (this.saving) {
+      this.saveAgain = true;
+      return;
+    }
     this.savePending = false;
 
     const doc: InkFile = {
       version: 1,
       kind: this.isPdf ? "pdf" : "markdown",
-      source: this.file.path,
+      source: target.path,
       pageWidth: this.pageWidth,
       pageHeight: this.metrics.height,
       pageTops: this.metrics.pageTops,
@@ -516,15 +627,32 @@ export class InkView extends FileView {
       strokes: serializeStrokes(this.engine.strokes)
     };
 
-    try {
-      await this.plugin.storage.save(this.file, doc);
-      this.saveFailed = false;
-    } catch (error) {
-      console.error("[mobile-ink] save failed", error);
-      if (!this.saveFailed) {
-        this.saveFailed = true;
-        new Notice("标注保存失败，请检查库目录写入权限。");
+    this.saving = true;
+    const run = (async () => {
+      try {
+        await this.plugin.storage.save(target, doc);
+        this.saveFailed = false;
+      } catch (error) {
+        console.error("[mobile-ink] save failed", error);
+        if (!this.saveFailed) {
+          this.saveFailed = true;
+          new Notice("标注保存失败，请检查库目录写入权限。");
+        }
       }
+    })();
+
+    this.savePromise = run;
+    try {
+      await run;
+    } finally {
+      this.saving = false;
+      this.savePromise = null;
+    }
+
+    if (this.saveAgain) {
+      this.saveAgain = false;
+      this.savePending = true;
+      void this.saveNow(this.currentFile);
     }
   }
 
@@ -620,7 +748,7 @@ export class InkView extends FileView {
       this.engine?.redo();
       this.updateToolbar();
     });
-    this.iconButton(actionsRow, "trash-2", "清空本页标注", () => {
+    this.iconButton(actionsRow, "trash-2", "清空全部标注", () => {
       this.engine?.clear();
       this.updateToolbar();
     });
@@ -639,7 +767,7 @@ export class InkView extends FileView {
 
     const tail = actionsRow.createDiv({ cls: "mia-group mia-tail" });
     this.iconButton(tail, "refresh-cw", "重新加载（笔记改动后按锚点重排）", () => {
-      const file = this.file;
+      const file = this.currentFile ?? this.file;
       if (file) void this.onLoadFile(file);
     });
     this.iconButton(tail, "x", "退出手写标注", () => this.exitView());
@@ -717,10 +845,12 @@ export class InkView extends FileView {
   }
 
   private exitView(): void {
-    const file = this.file;
+    const file = this.currentFile ?? this.file;
     if (!file) return;
-    void this.flushSave();
-    const type = file.extension === "pdf" ? "pdf" : "markdown";
-    void this.leaf.setViewState({ type, active: true, state: { file: file.path } });
+    void (async () => {
+      await this.flushSave(file);
+      const type = file.extension === "pdf" ? "pdf" : "markdown";
+      await this.leaf.setViewState({ type, active: true, state: { file: file.path } });
+    })();
   }
 }

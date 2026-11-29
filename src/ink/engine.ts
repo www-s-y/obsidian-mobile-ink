@@ -14,6 +14,7 @@ type EngineOptions = {
 
 const MAX_HISTORY = 50;
 const TOUCH_SUPPRESS_MS = 1500;
+const TOUCH_SCROLL_BLOCK_MS = 600;
 
 export class InkEngine {
   strokes: Stroke[] = [];
@@ -28,8 +29,10 @@ export class InkEngine {
   private erasePushedHistory = false;
   private lastEraseAt = 0;
   private liveRaf = 0;
+  private scrollRaf = 0;
   private liveCount = 0;
   private liveReset = true;
+  private liveHasContent = false;
   private zoom = 1;
   private metrics: PageMetrics = { width: 0, height: 0 };
   private destroyed = false;
@@ -81,6 +84,8 @@ export class InkEngine {
     el.addEventListener("pointermove", this.onPointerMove, { capture: true });
     el.addEventListener("pointerup", this.onPointerUp, { capture: true });
     el.addEventListener("pointercancel", this.onPointerCancel, { capture: true });
+    el.addEventListener("lostpointercapture", this.onLostPointerCapture);
+    el.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: false });
     el.addEventListener("scroll", this.onScroll, { passive: true });
     window.addEventListener("resize", this.onResize);
   }
@@ -92,11 +97,27 @@ export class InkEngine {
     el.removeEventListener("pointermove", this.onPointerMove, { capture: true });
     el.removeEventListener("pointerup", this.onPointerUp, { capture: true });
     el.removeEventListener("pointercancel", this.onPointerCancel, { capture: true });
+    el.removeEventListener("lostpointercapture", this.onLostPointerCapture);
+    el.removeEventListener("touchstart", this.onTouchStart, { capture: true });
     el.removeEventListener("scroll", this.onScroll);
     window.removeEventListener("resize", this.onResize);
     if (this.liveRaf) window.cancelAnimationFrame(this.liveRaf);
+    if (this.scrollRaf) window.cancelAnimationFrame(this.scrollRaf);
     this.active = null;
   }
+
+  /**
+   * iPad palm rejection: while the Pencil is down (or has just been lifted),
+   * stop touch gestures from scrolling the page under the nib.
+   */
+  private onTouchStart = (event: TouchEvent): void => {
+    if (this.tool.allowFinger) return;
+    const penActive = this.activePointerId !== -1;
+    const penRecent = Date.now() - this.lastPenAt < TOUCH_SCROLL_BLOCK_MS;
+    if ((penActive || penRecent) && event.cancelable) {
+      event.preventDefault();
+    }
+  };
 
   private onResize = (): void => {
     this.resizeLive();
@@ -114,6 +135,8 @@ export class InkEngine {
     canvas.style.height = `${height}px`;
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
+    this.liveHasContent = false;
+    this.liveCount = 0;
   }
 
   private updateLiveOffset(): void {
@@ -125,8 +148,12 @@ export class InkEngine {
     this.updateLiveOffset();
     this.liveReset = true;
     this.scheduleLive();
-    const viewportHeight = this.options.scrollEl.clientHeight;
-    this.options.tiles.sync(this.options.scrollEl.scrollTop / this.zoom, viewportHeight / this.zoom);
+    if (this.scrollRaf) return;
+    this.scrollRaf = window.requestAnimationFrame(() => {
+      this.scrollRaf = 0;
+      const viewportHeight = this.options.scrollEl.clientHeight;
+      this.options.tiles.sync(this.options.scrollEl.scrollTop / this.zoom, viewportHeight / this.zoom);
+    });
   };
 
   private onPointerDown = (event: PointerEvent): void => {
@@ -211,6 +238,7 @@ export class InkEngine {
     }
 
     if (this.active) {
+      this.appendPoint(event);
       const stroke = this.active;
       this.active = null;
       this.releaseCapture(event.pointerId);
@@ -230,10 +258,21 @@ export class InkEngine {
 
   private onPointerCancel = (event: PointerEvent): void => {
     if (event.pointerId !== this.activePointerId) return;
+    if (event.pointerType === "pen") this.lastPenAt = Date.now();
     this.active = null;
     this.erasing = false;
     this.erasePushedHistory = false;
     this.releaseCapture(event.pointerId);
+    this.scheduleLive();
+  };
+
+  private onLostPointerCapture = (event: PointerEvent): void => {
+    if (event.pointerId !== this.activePointerId) return;
+    this.active = null;
+    this.erasing = false;
+    this.erasePushedHistory = false;
+    this.activePointerId = -1;
+    this.liveReset = true;
     this.scheduleLive();
   };
 
@@ -361,6 +400,7 @@ export class InkEngine {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     this.liveCount = 0;
+    this.liveHasContent = false;
   }
 
   private paintLive(): void {
@@ -369,7 +409,7 @@ export class InkEngine {
     if (!ctx) return;
 
     if (!this.active) {
-      this.clearLive();
+      if (this.liveHasContent) this.clearLive();
       this.liveReset = false;
       return;
     }
@@ -393,5 +433,6 @@ export class InkEngine {
       drawStrokeTail(ctx, this.active, this.liveCount);
     }
     this.liveCount = this.active.pts.length;
+    this.liveHasContent = true;
   }
 }

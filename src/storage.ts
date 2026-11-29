@@ -35,15 +35,25 @@ export class InkStorage {
     const tmp = `${target}.tmp`;
 
     try {
-      if (!(await adapter.exists(this.folder))) {
-        await adapter.mkdir(this.folder);
+      const folder = normalizePath(this.folder);
+      const parts = folder.split("/").filter(Boolean);
+      let current = "";
+      for (const part of parts) {
+        current = current ? `${current}/${part}` : part;
+        if (!(await adapter.exists(current))) {
+          await adapter.mkdir(current);
+        }
       }
       await adapter.write(tmp, payload);
       try {
         await adapter.rename(tmp, target);
       } catch {
         await adapter.write(target, payload);
-        if (await adapter.exists(tmp)) await adapter.remove(tmp);
+        try {
+          if (await adapter.exists(tmp)) await adapter.remove(tmp);
+        } catch {
+          /* ignore */
+        }
       }
     } catch (error) {
       console.error("[mobile-ink] failed to save annotation", error);
@@ -62,12 +72,14 @@ export function serializeStrokes(strokes: Stroke[]): SerializedStroke[] {
       prevT = t;
     }
     const anchor = stroke.anchor
-      ? ([stroke.anchor.fp, stroke.anchor.path.join("."), round(stroke.anchor.dx, 1), round(stroke.anchor.dy, 1)] as [
-          string,
-          string,
-          number,
-          number
-        ])
+      ? ([
+          stroke.anchor.fp,
+          stroke.anchor.path.join("."),
+          round(stroke.anchor.dx, 1),
+          round(stroke.anchor.dy, 1),
+          stroke.anchor.quote ?? "",
+          stroke.anchor.tag ?? ""
+        ] as [string, string, number, number, string, string])
       : undefined;
 
     return {
@@ -102,21 +114,23 @@ export function deserializeStrokes(items: SerializedStroke[]): Stroke[] {
 
     const anchor = item.a
       ? {
-          fp: item.a[0],
+          fp: typeof item.a[0] === "string" ? item.a[0] : "",
           path: String(item.a[1])
             .split(".")
             .filter((part) => part !== "")
             .map((part) => Number(part))
             .filter((part) => Number.isFinite(part)),
-          dx: item.a[2],
-          dy: item.a[3]
+          dx: Number.isFinite(item.a[2]) ? item.a[2] : 0,
+          dy: Number.isFinite(item.a[3]) ? item.a[3] : 0,
+          quote: typeof item.a[4] === "string" && item.a[4] ? item.a[4] : undefined,
+          tag: typeof item.a[5] === "string" && item.a[5] ? item.a[5] : undefined
         }
       : null;
 
     strokes.push({
-      id: item.i || Math.random().toString(36).slice(2, 10),
+      id: typeof item.i === "string" && item.i ? item.i : Math.random().toString(36).slice(2, 10),
       tool: item.t === "highlighter" ? "highlighter" : "pen",
-      color: item.c || "#111111",
+      color: typeof item.c === "string" && item.c ? item.c : "#111111",
       width: Number.isFinite(item.w) ? item.w : 2.5,
       page: Number.isFinite(item.p) ? item.p : 0,
       pts,

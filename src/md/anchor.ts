@@ -40,7 +40,8 @@ export function buildBlocks(bgEl: HTMLElement, pageEl: HTMLElement, zoom: number
       left: (rect.left - pageRect.left) / zoom,
       top: (rect.top - pageRect.top) / zoom,
       width: rect.width / zoom,
-      height: rect.height / zoom
+      height: rect.height / zoom,
+      text
     });
   }
 
@@ -50,21 +51,34 @@ export function buildBlocks(bgEl: HTMLElement, pageEl: HTMLElement, zoom: number
 export function anchorForPoint(blocks: MdBlock[], x: number, y: number): MdAnchor | null {
   let best: MdBlock | null = null;
   let bestArea = Infinity;
+  let nearest: MdBlock | null = null;
+  let nearestDistance = Infinity;
 
   for (const block of blocks) {
     const margin = 6;
-    if (
-      x >= block.left - margin &&
-      x <= block.left + block.width + margin &&
-      y >= block.top - margin &&
-      y <= block.top + block.height + margin
-    ) {
+    const insideX = x >= block.left - margin && x <= block.left + block.width + margin;
+    const insideY = y >= block.top - margin && y <= block.top + block.height + margin;
+
+    if (insideX && insideY) {
       const area = block.width * block.height;
       if (area < bestArea) {
         best = block;
         bestArea = area;
       }
+      continue;
     }
+
+    const dx = x < block.left ? block.left - x : x > block.left + block.width ? x - (block.left + block.width) : 0;
+    const dy = y < block.top ? block.top - y : y > block.top + block.height ? y - (block.top + block.height) : 0;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    if (distance < nearestDistance) {
+      nearest = block;
+      nearestDistance = distance;
+    }
+  }
+
+  if (!best && nearest && nearestDistance <= 32) {
+    best = nearest;
   }
 
   if (!best) return null;
@@ -72,38 +86,41 @@ export function anchorForPoint(blocks: MdBlock[], x: number, y: number): MdAncho
     fp: best.fp,
     path: best.path,
     dx: x - best.left,
-    dy: y - best.top
+    dy: y - best.top,
+    quote: best.text.slice(0, 32),
+    tag: best.tag
   };
 }
 
-function pathDistance(a: number[], b: number[]): number {
-  const length = Math.max(a.length, b.length);
-  let distance = 0;
-  for (let i = 0; i < length; i++) {
-    const av = a[i] ?? -1;
-    const bv = b[i] ?? -1;
-    distance += Math.abs(av - bv) * Math.pow(10, length - i);
-  }
-  return distance;
-}
-
 export function resolveAnchor(anchor: MdAnchor, blocks: MdBlock[]): { x: number; y: number } | null {
+  const tag = anchor.tag || anchor.fp.split("|")[0] || "";
+  const key = pathKey(anchor.path);
   const candidates = blocks.filter((block) => block.fp === anchor.fp);
   let block: MdBlock | null = null;
 
   if (candidates.length === 1) {
     block = candidates[0];
   } else if (candidates.length > 1) {
-    const key = pathKey(anchor.path);
-    block = candidates.find((item) => pathKey(item.path) === key) ?? candidates[0];
+    block = candidates.find((item) => pathKey(item.path) === key) ?? null;
   }
 
   if (!block) {
-    block = blocks.find((item) => pathKey(item.path) === pathKey(anchor.path)) ?? null;
+    const quote = (anchor.quote || "").trim();
+    if (quote.length >= 4) {
+      const prefix = quote.slice(0, 24);
+      const similar = blocks.filter(
+        (item) => (!tag || item.tag === tag) && item.text.startsWith(prefix)
+      );
+      if (similar.length === 1) {
+        block = similar[0];
+      } else if (similar.length > 1) {
+        block = similar.find((item) => pathKey(item.path) === key) ?? null;
+      }
+    } else {
+      block = blocks.find((item) => pathKey(item.path) === key && (!tag || item.tag === tag)) ?? null;
+    }
   }
 
   if (!block) return null;
   return { x: block.left + anchor.dx, y: block.top + anchor.dy };
 }
-
-export { pathDistance };
