@@ -2,7 +2,7 @@ import { PageMetrics, Stroke } from "../types";
 import { Bounds, boundsIntersect, drawStroke, strokeBounds } from "./render";
 
 export const TILE_HEIGHT = 512;
-const MAX_TILE_PIXELS = 2_800_000;
+const MAX_TILE_PIXELS = 2_400_000;
 
 type Tile = {
   index: number;

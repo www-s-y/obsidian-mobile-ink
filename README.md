@@ -20,7 +20,7 @@
 
 1. 在 Obsidian 里安装并启用 **BRAT**。
 2. 命令面板运行 `BRAT: Add a beta plugin for testing`。
-3. 输入仓库地址：`<你的GitHub用户名>/obsidian-mobile-ink`。
+3. 输入仓库地址：`www-s-y/obsidian-mobile-ink`。
 4. BRAT 会读取最新 Release 的 `manifest.json`、`main.js`、`styles.css`。
 5. 在「第三方插件」里启用 **Mobile Ink Pencil**。
 

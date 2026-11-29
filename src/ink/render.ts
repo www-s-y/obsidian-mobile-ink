@@ -90,6 +90,47 @@ export function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void 
   ctx.restore();
 }
 
+/**
+ * Draw only the newest part of a pen stroke onto an existing canvas.
+ * Used for live input so we don't clear a 4-megapixel canvas at 120 Hz.
+ */
+export function drawStrokeTail(ctx: CanvasRenderingContext2D, stroke: Stroke, drawnCount: number): void {
+  const pts = stroke.pts;
+  if (pts.length === 0 || stroke.tool !== "pen") return;
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.strokeStyle = stroke.color;
+  ctx.fillStyle = stroke.color;
+
+  if (pts.length === 1) {
+    if (drawnCount === 0) {
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, pressureWidth(stroke.width, pts[0].p) / 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    return;
+  }
+
+  const start = drawnCount <= 1 ? 0 : drawnCount - 1;
+  for (let i = start; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const w = (pressureWidth(stroke.width, a.p) + pressureWidth(stroke.width, b.p)) / 2;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.lineWidth = w;
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
 function distanceToSegmentSq(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
   const vx = bx - ax;
   const vy = by - ay;

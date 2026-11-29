@@ -1,5 +1,5 @@
 import { PageMetrics, Point, Stroke, ToolState } from "../types";
-import { drawStroke, hitStroke } from "./render";
+import { drawStroke, drawStrokeTail, hitStroke } from "./render";
 import { TileLayer } from "./tiles";
 
 type EngineOptions = {
@@ -28,6 +28,8 @@ export class InkEngine {
   private erasePushedHistory = false;
   private lastEraseAt = 0;
   private liveRaf = 0;
+  private liveCount = 0;
+  private liveReset = true;
   private zoom = 1;
   private metrics: PageMetrics = { width: 0, height: 0 };
   private destroyed = false;
@@ -45,17 +47,20 @@ export class InkEngine {
   setZoom(zoom: number): void {
     this.zoom = zoom;
     this.updateLiveOffset();
+    this.liveReset = true;
     this.scheduleLive();
   }
 
   setMetrics(metrics: PageMetrics): void {
     this.metrics = metrics;
+    this.liveReset = true;
     this.scheduleLive();
   }
 
   refreshSize(): void {
     this.resizeLive();
     this.updateLiveOffset();
+    this.liveReset = true;
     this.scheduleLive();
   }
 
@@ -92,6 +97,7 @@ export class InkEngine {
   private onResize = (): void => {
     this.resizeLive();
     this.updateLiveOffset();
+    this.liveReset = true;
     this.scheduleLive();
   };
 
@@ -113,6 +119,7 @@ export class InkEngine {
 
   private onScroll = (): void => {
     this.updateLiveOffset();
+    this.liveReset = true;
     this.scheduleLive();
     const viewportHeight = this.options.scrollEl.clientHeight;
     this.options.tiles.sync(this.options.scrollEl.scrollTop / this.zoom, viewportHeight / this.zoom);
@@ -162,6 +169,8 @@ export class InkEngine {
     };
     this.active = stroke;
     this.strokeStartedAt = performance.now();
+    this.liveReset = true;
+    this.liveCount = 0;
     this.scheduleLive();
   };
 
@@ -208,6 +217,7 @@ export class InkEngine {
         this.options.tiles.addStroke(stroke);
         this.options.onChange();
       }
+      this.liveReset = true;
       this.scheduleLive();
     } else {
       this.releaseCapture(event.pointerId);
@@ -340,22 +350,44 @@ export class InkEngine {
     });
   }
 
+  private clearLive(): void {
+    const canvas = this.options.liveCanvas;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    this.liveCount = 0;
+  }
+
   private paintLive(): void {
     const canvas = this.options.liveCanvas;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    if (!this.active) {
+      this.clearLive();
+      this.liveReset = false;
+      return;
+    }
+
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const fullRedraw = this.liveReset || this.active.tool === "highlighter";
+    if (fullRedraw) {
+      this.clearLive();
+      this.liveReset = false;
+    }
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    if (!this.active) return;
-
     const pageRect = this.options.pageEl.getBoundingClientRect();
     const scrollRect = this.options.scrollEl.getBoundingClientRect();
     ctx.translate(pageRect.left - scrollRect.left, pageRect.top - scrollRect.top);
     ctx.scale(this.zoom, this.zoom);
-    drawStroke(ctx, this.active);
+
+    if (this.active.tool === "highlighter") {
+      drawStroke(ctx, this.active);
+    } else {
+      drawStrokeTail(ctx, this.active, this.liveCount);
+    }
+    this.liveCount = this.active.pts.length;
   }
 }
