@@ -933,7 +933,10 @@ export class InkView extends FileView {
 
   private onLookupPointerDown = (event: PointerEvent): void => {
     if (!this.lookupMode) return;
-    if (this.lookupStart) return;
+    if (this.lookupStart) {
+      if (Date.now() - this.lookupStart.time < 3000) return;
+      this.lookupStart = null;
+    }
     if (event.pointerType === "mouse" && event.button !== 0) return;
 
     this.lookupStart = {
