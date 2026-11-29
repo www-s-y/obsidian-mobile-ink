@@ -213,7 +213,7 @@
 }
 
 .mia-btn-label {
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
   color: inherit;
   white-space: nowrap;
@@ -222,7 +222,7 @@
 .mia-group-label {
   align-self: center;
   padding: 0 2px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-faint);
   white-space: nowrap;
 }
