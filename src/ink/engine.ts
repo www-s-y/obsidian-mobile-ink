@@ -1,0 +1,361 @@
+import { PageMetrics, Point, Stroke, ToolState } from "../types";
+import { drawStroke, hitStroke } from "./render";
+import { TileLayer } from "./tiles";
+
+type EngineOptions = {
+  scrollEl: HTMLElement;
+  pageEl: HTMLElement;
+  liveCanvas: HTMLCanvasElement;
+  tiles: TileLayer;
+  toolState: ToolState;
+  onChange: () => void;
+  decorateStroke?: (stroke: Stroke) => void;
+};
+
+const MAX_HISTORY = 50;
+const TOUCH_SUPPRESS_MS = 1500;
+
+export class InkEngine {
+  strokes: Stroke[] = [];
+
+  private undoStack: Stroke[][] = [];
+  private redoStack: Stroke[][] = [];
+  private active: Stroke | null = null;
+  private activePointerId = -1;
+  private strokeStartedAt = 0;
+  private lastPenAt = 0;
+  private erasing = false;
+  private erasePushedHistory = false;
+  private lastEraseAt = 0;
+  private liveRaf = 0;
+  private zoom = 1;
+  private metrics: PageMetrics = { width: 0, height: 0 };
+  private destroyed = false;
+
+  constructor(private readonly options: EngineOptions) {
+    this.bind();
+    this.resizeLive();
+    this.updateLiveOffset();
+  }
+
+  private get tool(): ToolState {
+    return this.options.toolState;
+  }
+
+  setZoom(zoom: number): void {
+    this.zoom = zoom;
+    this.updateLiveOffset();
+    this.scheduleLive();
+  }
+
+  setMetrics(metrics: PageMetrics): void {
+    this.metrics = metrics;
+    this.scheduleLive();
+  }
+
+  refreshSize(): void {
+    this.resizeLive();
+    this.updateLiveOffset();
+    this.scheduleLive();
+  }
+
+  load(strokes: Stroke[]): void {
+    this.strokes = strokes;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.options.tiles.redrawAll();
+  }
+
+  private bind(): void {
+    const el = this.options.scrollEl;
+    el.addEventListener("pointerdown", this.onPointerDown, { capture: true });
+    el.addEventListener("pointermove", this.onPointerMove, { capture: true });
+    el.addEventListener("pointerup", this.onPointerUp, { capture: true });
+    el.addEventListener("pointercancel", this.onPointerCancel, { capture: true });
+    el.addEventListener("scroll", this.onScroll, { passive: true });
+    window.addEventListener("resize", this.onResize);
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    const el = this.options.scrollEl;
+    el.removeEventListener("pointerdown", this.onPointerDown, { capture: true });
+    el.removeEventListener("pointermove", this.onPointerMove, { capture: true });
+    el.removeEventListener("pointerup", this.onPointerUp, { capture: true });
+    el.removeEventListener("pointercancel", this.onPointerCancel, { capture: true });
+    el.removeEventListener("scroll", this.onScroll);
+    window.removeEventListener("resize", this.onResize);
+    if (this.liveRaf) window.cancelAnimationFrame(this.liveRaf);
+    this.active = null;
+  }
+
+  private onResize = (): void => {
+    this.resizeLive();
+    this.updateLiveOffset();
+    this.scheduleLive();
+  };
+
+  private resizeLive(): void {
+    const canvas = this.options.liveCanvas;
+    const width = Math.max(1, this.options.scrollEl.clientWidth);
+    const height = Math.max(1, this.options.scrollEl.clientHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+  }
+
+  private updateLiveOffset(): void {
+    const canvas = this.options.liveCanvas;
+    canvas.style.top = `${this.options.scrollEl.scrollTop}px`;
+  }
+
+  private onScroll = (): void => {
+    this.updateLiveOffset();
+    this.scheduleLive();
+    const viewportHeight = this.options.scrollEl.clientHeight;
+    this.options.tiles.sync(this.options.scrollEl.scrollTop / this.zoom, viewportHeight / this.zoom);
+  };
+
+  private onPointerDown = (event: PointerEvent): void => {
+    if (this.destroyed) return;
+    if (this.activePointerId !== -1) return;
+
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (event.pointerType === "touch") {
+      if (!this.tool.allowFinger) return;
+      if (Date.now() - this.lastPenAt < TOUCH_SUPPRESS_MS) return;
+    }
+    if (event.pointerType === "pen") {
+      if (event.pressure === 0 && event.buttons === 0) return;
+      this.lastPenAt = Date.now();
+    }
+
+    this.options.scrollEl.focus({ preventScroll: true });
+    event.preventDefault();
+    event.stopPropagation();
+
+    try {
+      this.options.scrollEl.setPointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+    this.activePointerId = event.pointerId;
+
+    if (this.tool.tool === "eraser") {
+      this.erasing = true;
+      this.erasePushedHistory = false;
+      this.eraseAt(event);
+      return;
+    }
+
+    const point = this.toPagePoint(event);
+    const stroke: Stroke = {
+      id: Math.random().toString(36).slice(2, 10),
+      tool: this.tool.tool === "highlighter" ? "highlighter" : "pen",
+      color: this.tool.tool === "highlighter" ? this.tool.highlighterColor : this.tool.color,
+      width: this.tool.tool === "highlighter" ? this.tool.highlighterWidth : this.tool.width,
+      page: 0,
+      pts: [point],
+      anchor: null
+    };
+    this.active = stroke;
+    this.strokeStartedAt = performance.now();
+    this.scheduleLive();
+  };
+
+  private onPointerMove = (event: PointerEvent): void => {
+    if (this.destroyed) return;
+    if (event.pointerId !== this.activePointerId) return;
+    event.preventDefault();
+
+    if (this.erasing) {
+      this.eraseAt(event);
+      return;
+    }
+
+    if (!this.active) return;
+
+    const events = typeof event.getCoalescedEvents === "function" ? event.getCoalescedEvents() : [event];
+    let changed = false;
+    for (const ev of events.length > 0 ? events : [event]) {
+      if (this.appendPoint(ev)) changed = true;
+    }
+    if (changed) this.scheduleLive();
+  };
+
+  private onPointerUp = (event: PointerEvent): void => {
+    if (event.pointerId !== this.activePointerId) return;
+    if (event.pointerType === "pen") this.lastPenAt = Date.now();
+    event.preventDefault();
+
+    if (this.erasing) {
+      this.erasing = false;
+      this.erasePushedHistory = false;
+      this.releaseCapture(event.pointerId);
+      return;
+    }
+
+    if (this.active) {
+      const stroke = this.active;
+      this.active = null;
+      this.releaseCapture(event.pointerId);
+      if (stroke.pts.length > 0) {
+        this.options.decorateStroke?.(stroke);
+        this.pushHistory();
+        this.strokes.push(stroke);
+        this.options.tiles.addStroke(stroke);
+        this.options.onChange();
+      }
+      this.scheduleLive();
+    } else {
+      this.releaseCapture(event.pointerId);
+    }
+  };
+
+  private onPointerCancel = (event: PointerEvent): void => {
+    if (event.pointerId !== this.activePointerId) return;
+    this.active = null;
+    this.erasing = false;
+    this.erasePushedHistory = false;
+    this.releaseCapture(event.pointerId);
+    this.scheduleLive();
+  };
+
+  private releaseCapture(pointerId: number): void {
+    this.activePointerId = -1;
+    try {
+      this.options.scrollEl.releasePointerCapture(pointerId);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private appendPoint(event: PointerEvent): boolean {
+    if (!this.active) return false;
+    const point = this.toPagePoint(event);
+    const pts = this.active.pts;
+    const last = pts[pts.length - 1];
+    const dx = point.x - last.x;
+    const dy = point.y - last.y;
+    if (dx * dx + dy * dy < 0.36) return false;
+    if (pts.length > 4000) return false;
+
+    point.t = Math.round(performance.now() - this.strokeStartedAt);
+    if (event.pointerType === "pen" && event.pressure === 0) {
+      point.p = last.p;
+    }
+    pts.push(point);
+    return true;
+  }
+
+  private toPagePoint(event: PointerEvent): Point {
+    const rect = this.options.pageEl.getBoundingClientRect();
+    const pressure = event.pointerType === "pen" ? event.pressure : 0.5;
+    return {
+      x: (event.clientX - rect.left) / this.zoom,
+      y: (event.clientY - rect.top) / this.zoom,
+      p: Number.isFinite(pressure) && pressure > 0 ? pressure : 0.5,
+      t: 0
+    };
+  }
+
+  private eraseAt(event: PointerEvent): void {
+    const now = performance.now();
+    if (now - this.lastEraseAt < 40) return;
+    this.lastEraseAt = now;
+
+    const point = this.toPagePoint(event);
+    const radius = this.tool.eraserRadius;
+    let changed = false;
+    const next: Stroke[] = [];
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    for (const stroke of this.strokes) {
+      if (hitStroke(stroke, point.x, point.y, radius)) {
+        changed = true;
+        for (const pt of stroke.pts) {
+          if (pt.y < minY) minY = pt.y;
+          if (pt.y > maxY) maxY = pt.y;
+        }
+      } else {
+        next.push(stroke);
+      }
+    }
+
+    if (!changed) return;
+
+    if (!this.erasePushedHistory) {
+      this.pushHistory();
+      this.erasePushedHistory = true;
+    }
+
+    this.strokes = next;
+    const pad = radius + 24;
+    this.options.tiles.redrawRange(minY - pad, maxY + pad);
+    this.options.onChange();
+  }
+
+  private pushHistory(): void {
+    this.undoStack.push(this.strokes.slice());
+    if (this.undoStack.length > MAX_HISTORY) this.undoStack.shift();
+    this.redoStack = [];
+  }
+
+  undo(): boolean {
+    const previous = this.undoStack.pop();
+    if (!previous) return false;
+    this.redoStack.push(this.strokes.slice());
+    this.strokes = previous;
+    this.options.tiles.redrawAll();
+    this.options.onChange();
+    return true;
+  }
+
+  redo(): boolean {
+    const next = this.redoStack.pop();
+    if (!next) return false;
+    this.undoStack.push(this.strokes.slice());
+    this.strokes = next;
+    this.options.tiles.redrawAll();
+    this.options.onChange();
+    return true;
+  }
+
+  clear(): void {
+    if (this.strokes.length === 0) return;
+    this.pushHistory();
+    this.strokes = [];
+    this.options.tiles.redrawAll();
+    this.options.onChange();
+  }
+
+  scheduleLive(): void {
+    if (this.liveRaf) return;
+    this.liveRaf = window.requestAnimationFrame(() => {
+      this.liveRaf = 0;
+      this.paintLive();
+    });
+  }
+
+  private paintLive(): void {
+    const canvas = this.options.liveCanvas;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    if (!this.active) return;
+
+    const pageRect = this.options.pageEl.getBoundingClientRect();
+    const scrollRect = this.options.scrollEl.getBoundingClientRect();
+    ctx.translate(pageRect.left - scrollRect.left, pageRect.top - scrollRect.top);
+    ctx.scale(this.zoom, this.zoom);
+    drawStroke(ctx, this.active);
+  }
+}

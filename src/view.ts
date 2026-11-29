@@ -1,0 +1,726 @@
+import {
+  FileView,
+  MarkdownRenderer,
+  Notice,
+  TFile,
+  WorkspaceLeaf,
+  loadPdfJs,
+  setIcon
+} from "obsidian";
+import type MobileInkPlugin from "./main";
+import { InkEngine } from "./ink/engine";
+import { TileLayer } from "./ink/tiles";
+import { anchorForPoint, buildBlocks, resolveAnchor } from "./md/anchor";
+import { deserializeStrokes, serializeStrokes } from "./storage";
+import { InkFile, MdBlock, PageMetrics, Stroke, Tool, ToolState } from "./types";
+import { clamp, nextFrame, waitForImages } from "./util";
+
+export const VIEW_TYPE_INK = "mobile-ink-view";
+
+type PdfPage = {
+  num: number;
+  top: number;
+  width: number;
+  height: number;
+  el: HTMLElement;
+  canvas: HTMLCanvasElement;
+  page: any;
+  baseScale: number;
+  rendered: boolean;
+  rendering: boolean;
+  task: any;
+};
+
+const COLORS = ["#111111", "#2f6fed", "#e2453c", "#e0a400", "#2e9e5b", "#8b5cf6", "#ffd54a"];
+const PAGE_GAP = 16;
+
+export class InkView extends FileView {
+  private plugin: MobileInkPlugin;
+
+  private rootEl!: HTMLElement;
+  private scrollEl!: HTMLElement;
+  private pageEl!: HTMLElement;
+  private bgEl!: HTMLElement;
+  private tilesEl!: HTMLElement;
+  private liveCanvas!: HTMLCanvasElement;
+  private toolbarEl!: HTMLElement;
+  private statusEl: HTMLElement | null = null;
+
+  private tiles: TileLayer | null = null;
+  private engine: InkEngine | null = null;
+
+  private toolState: ToolState;
+  private zoom = 1;
+  private pageWidth = 760;
+  private metrics: PageMetrics = { width: 760, height: 800 };
+  private blocks: MdBlock[] = [];
+  private orphans = 0;
+
+  private isPdf = false;
+  private pdfDoc: any = null;
+  private pdfPages: PdfPage[] = [];
+  private pdfScrollRaf = 0;
+
+  private loadToken = 0;
+  private saveTimer: number | null = null;
+  private savePending = false;
+  private saveFailed = false;
+  private destroyed = false;
+
+  constructor(leaf: WorkspaceLeaf, plugin: MobileInkPlugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.navigation = true;
+    this.toolState = {
+      tool: "pen",
+      color: COLORS[0],
+      width: plugin.settings.defaultPenWidth,
+      highlighterColor: "#ffd54a",
+      highlighterWidth: plugin.settings.highlighterWidth,
+      eraserRadius: plugin.settings.eraserRadius,
+      allowFinger: plugin.settings.allowFingerDrawing
+    };
+  }
+
+  getViewType(): string {
+    return VIEW_TYPE_INK;
+  }
+
+  getDisplayText(): string {
+    return this.file ? `Ink: ${this.file.basename}` : "Ink";
+  }
+
+  getIcon(): string {
+    return "pencil";
+  }
+
+  canAcceptExtension(extension: string): boolean {
+    return extension === "md" || extension === "pdf";
+  }
+
+  onOpen(): Promise<void> {
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "hidden") void this.saveNow();
+    });
+    this.registerDomEvent(window, "pagehide", () => {
+      void this.saveNow();
+    });
+    return Promise.resolve();
+  }
+
+  async onLoadFile(file: TFile): Promise<void> {
+    await super.onLoadFile(file);
+    this.loadToken++;
+    const token = this.loadToken;
+    await this.flushSave();
+    this.destroyEngine();
+    this.disposePdf();
+    this.blocks = [];
+    this.orphans = 0;
+    this.zoom = 1;
+    this.saveFailed = false;
+
+    this.contentEl.empty();
+    this.contentEl.addClass("mia-view");
+    this.buildShell();
+    await nextFrame();
+
+    this.isPdf = file.extension === "pdf";
+    this.pageWidth = this.measureWidth();
+    this.pageEl.style.width = `${this.pageWidth}px`;
+
+    const saved = await this.plugin.storage.load(file);
+    if (token !== this.loadToken) return;
+
+    try {
+      if (this.isPdf) {
+        await this.renderPdf(file, token);
+      } else {
+        await this.renderMarkdown(file, token);
+      }
+    } catch (error) {
+      console.error("[mobile-ink] render failed", error);
+      this.showStatus(`无法打开该文件：${String(error)}`);
+      return;
+    }
+    if (token !== this.loadToken) return;
+
+    this.tiles = new TileLayer(this.tilesEl, () => this.engine?.strokes ?? []);
+    this.tiles.setMetrics(this.metrics);
+
+    this.engine = new InkEngine({
+      scrollEl: this.scrollEl,
+      pageEl: this.pageEl,
+      liveCanvas: this.liveCanvas,
+      tiles: this.tiles,
+      toolState: this.toolState,
+      onChange: () => this.scheduleSave(),
+      decorateStroke: (stroke) => this.decorateStroke(stroke)
+    });
+    this.engine.setMetrics(this.metrics);
+    this.engine.setZoom(1);
+
+    const strokes = this.restoreStrokes(saved);
+    this.engine.load(strokes);
+    this.tiles.sync(this.scrollEl.scrollTop, this.scrollEl.clientHeight);
+
+    this.buildToolbar();
+    this.updateToolbar();
+    window.requestAnimationFrame(() => this.engine?.refreshSize());
+
+    if (this.orphans > 0) {
+      new Notice(`有 ${this.orphans} 处笔迹未找到原锚点，可能停留在旧位置。`);
+    }
+  }
+
+  async onUnloadFile(file: TFile): Promise<void> {
+    await this.flushSave();
+    this.destroyEngine();
+    this.disposePdf();
+    this.contentEl.removeClass("mia-view");
+    await super.onUnloadFile(file);
+  }
+
+  onunload(): void {
+    this.destroyed = true;
+    void this.saveNow();
+    this.destroyEngine();
+    this.disposePdf();
+    this.contentEl.removeClass("mia-view");
+  }
+
+  private buildShell(): void {
+    this.rootEl = this.contentEl.createDiv({ cls: "mia-root" });
+    this.scrollEl = this.rootEl.createDiv({ cls: "mia-scroll" });
+    this.scrollEl.tabIndex = -1;
+    this.pageEl = this.scrollEl.createDiv({ cls: "mia-page" });
+    this.bgEl = this.pageEl.createDiv({ cls: "mia-bg" });
+    this.tilesEl = this.pageEl.createDiv({ cls: "mia-tiles" });
+    this.liveCanvas = this.scrollEl.createEl("canvas", { cls: "mia-live" });
+    this.toolbarEl = this.rootEl.createDiv({ cls: "mia-toolbar" });
+
+    this.scrollEl.addEventListener("scroll", () => {
+      if (this.isPdf) this.queuePdfSync();
+    }, { passive: true });
+  }
+
+  private measureWidth(): number {
+    const available = this.scrollEl.clientWidth - 24;
+    return Math.max(320, Math.min(760, available || 720));
+  }
+
+  private showStatus(text: string): void {
+    if (this.statusEl) this.statusEl.remove();
+    this.statusEl = this.rootEl.createDiv({ cls: "mia-status", text });
+  }
+
+  private async renderMarkdown(file: TFile, token: number): Promise<void> {
+    this.bgEl.addClass("markdown-preview-view", "markdown-rendered");
+    const markdown = await this.app.vault.cachedRead(file);
+    await MarkdownRenderer.render(this.app, markdown, this.bgEl, file.path, this);
+    if (token !== this.loadToken) return;
+
+    await nextFrame();
+    await nextFrame();
+    await waitForImages(this.bgEl);
+    try {
+      await document.fonts.ready;
+    } catch {
+      /* ignore */
+    }
+    await nextFrame();
+
+    const height = Math.max(640, Math.ceil(this.bgEl.scrollHeight));
+    this.pageEl.style.height = `${height}px`;
+    this.metrics = { width: this.pageWidth, height };
+    this.blocks = buildBlocks(this.bgEl, this.pageEl, this.zoom);
+  }
+
+  private async renderPdf(file: TFile, token: number): Promise<void> {
+    this.bgEl.addClass("mia-pdf-bg");
+    let pdfjs: any;
+    try {
+      pdfjs = await loadPdfJs();
+    } catch (error) {
+      this.showStatus("当前 Obsidian 版本无法加载 PDF 引擎，请升级到 1.8 以上。");
+      console.error("[mobile-ink] loadPdfJs failed", error);
+      return;
+    }
+
+    const data = new Uint8Array(await this.app.vault.readBinary(file));
+    const doc = await pdfjs.getDocument({
+      data,
+      isEvalSupported: false,
+      useWorkerFetch: false
+    }).promise;
+    if (token !== this.loadToken) {
+      void doc.destroy();
+      return;
+    }
+    this.pdfDoc = doc;
+
+    const pages: PdfPage[] = [];
+    let top = 0;
+    for (let i = 1; i <= doc.numPages; i++) {
+      if (token !== this.loadToken) return;
+      const page = await doc.getPage(i);
+      const base = page.getViewport({ scale: 1 });
+      const scale = this.pageWidth / Math.max(1, base.width);
+      const viewport = page.getViewport({ scale });
+      const height = Math.ceil(viewport.height);
+
+      const el = this.bgEl.createDiv({ cls: "mia-pdf-page" });
+      el.style.top = `${top}px`;
+      el.style.width = `${this.pageWidth}px`;
+      el.style.height = `${height}px`;
+      const canvas = el.createEl("canvas", { cls: "mia-pdf-canvas" });
+      canvas.style.width = `${this.pageWidth}px`;
+      canvas.style.height = `${height}px`;
+
+      pages.push({
+        num: i,
+        top,
+        width: this.pageWidth,
+        height,
+        el,
+        canvas,
+        page,
+        baseScale: scale,
+        rendered: false,
+        rendering: false,
+        task: null
+      });
+
+      top += height + PAGE_GAP;
+      if (i % 10 === 0) await nextFrame();
+    }
+
+    this.pdfPages = pages;
+    const totalHeight = Math.max(640, top);
+    this.pageEl.style.height = `${totalHeight}px`;
+    this.metrics = {
+      width: this.pageWidth,
+      height: totalHeight,
+      pageTops: pages.map((p) => p.top),
+      pageHeights: pages.map((p) => p.height)
+    };
+
+    this.syncPdfPages();
+  }
+
+  private queuePdfSync(): void {
+    if (this.pdfScrollRaf) return;
+    this.pdfScrollRaf = window.requestAnimationFrame(() => {
+      this.pdfScrollRaf = 0;
+      this.syncPdfPages();
+      this.updatePdfLabel();
+    });
+  }
+
+  private syncPdfPages(): void {
+    if (!this.isPdf || this.pdfPages.length === 0) return;
+    const top = this.scrollEl.scrollTop / this.zoom - 320;
+    const bottom = top + this.scrollEl.clientHeight / this.zoom + 640;
+    const visible: PdfPage[] = [];
+
+    for (const page of this.pdfPages) {
+      if (page.top < bottom && page.top + page.height > top) {
+        visible.push(page);
+        void this.renderPdfPage(page);
+      }
+    }
+
+    for (const page of this.pdfPages) {
+      if (page.rendered && !visible.includes(page)) {
+        this.releasePdfPage(page);
+      }
+    }
+  }
+
+  private async renderPdfPage(item: PdfPage): Promise<void> {
+    if (item.rendered || item.rendering) return;
+    item.rendering = true;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2) * Math.min(this.zoom, 2);
+    const viewport = item.page.getViewport({ scale: item.baseScale * dpr });
+    item.canvas.width = Math.max(1, Math.round(viewport.width));
+    item.canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = item.canvas.getContext("2d");
+    if (!ctx) {
+      item.rendering = false;
+      return;
+    }
+
+    try {
+      item.task = item.page.render({ canvasContext: ctx, viewport, intent: "display" });
+      await item.task.promise;
+      item.rendered = true;
+      item.el.addClass("is-rendered");
+    } catch (error) {
+      console.error("[mobile-ink] pdf page render failed", item.num, error);
+    } finally {
+      item.rendering = false;
+      item.task = null;
+    }
+  }
+
+  private releasePdfPage(item: PdfPage): void {
+    if (item.task) {
+      try {
+        item.task.cancel();
+      } catch {
+        /* ignore */
+      }
+      item.task = null;
+    }
+    item.canvas.width = 1;
+    item.canvas.height = 1;
+    item.rendered = false;
+    item.el.removeClass("is-rendered");
+  }
+
+  private resetPdfRenders(): void {
+    for (const page of this.pdfPages) this.releasePdfPage(page);
+    this.syncPdfPages();
+  }
+
+  private disposePdf(): void {
+    if (this.pdfScrollRaf) {
+      window.cancelAnimationFrame(this.pdfScrollRaf);
+      this.pdfScrollRaf = 0;
+    }
+    for (const page of this.pdfPages) this.releasePdfPage(page);
+    this.pdfPages = [];
+    if (this.pdfDoc) {
+      const doc = this.pdfDoc;
+      this.pdfDoc = null;
+      try {
+        void doc.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private decorateStroke(stroke: Stroke): void {
+    if (stroke.pts.length === 0) return;
+    if (this.isPdf) {
+      stroke.page = this.pageAtY(stroke.pts[0].y);
+      return;
+    }
+    stroke.anchor = anchorForPoint(this.blocks, stroke.pts[0].x, stroke.pts[0].y);
+  }
+
+  private pageAtY(y: number): number {
+    for (let i = 0; i < this.pdfPages.length; i++) {
+      const page = this.pdfPages[i];
+      if (y >= page.top && y <= page.top + page.height) return page.num;
+    }
+    let best = 1;
+    let bestDistance = Infinity;
+    for (const page of this.pdfPages) {
+      const center = page.top + page.height / 2;
+      const distance = Math.abs(center - y);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = page.num;
+      }
+    }
+    return best;
+  }
+
+  private restoreStrokes(saved: InkFile | null): Stroke[] {
+    if (!saved) return [];
+    const strokes = deserializeStrokes(saved.strokes);
+    const sx = this.pageWidth / (saved.pageWidth || this.pageWidth);
+    const oldTops = saved.pageTops ?? [];
+    const oldHeights = saved.pageHeights ?? [];
+
+    for (const stroke of strokes) {
+      if (this.isPdf && stroke.page > 0) {
+        const oldTop = oldTops[stroke.page - 1] ?? 0;
+        const oldHeight = oldHeights[stroke.page - 1] ?? this.metrics.pageHeights?.[stroke.page - 1] ?? 1;
+        const newTop = this.metrics.pageTops?.[stroke.page - 1] ?? 0;
+        const newHeight = this.metrics.pageHeights?.[stroke.page - 1] ?? oldHeight;
+        const sy = newHeight / Math.max(1, oldHeight);
+        for (const pt of stroke.pts) {
+          pt.x *= sx;
+          pt.y = newTop + (pt.y - oldTop) * sy;
+        }
+        continue;
+      }
+
+      for (const pt of stroke.pts) {
+        pt.x *= sx;
+        pt.y *= sx;
+      }
+      if (stroke.anchor) {
+        stroke.anchor.dx *= sx;
+        stroke.anchor.dy *= sx;
+      }
+    }
+
+    if (!this.isPdf) {
+      for (const stroke of strokes) {
+        if (!stroke.anchor || stroke.pts.length === 0) continue;
+        const position = resolveAnchor(stroke.anchor, this.blocks);
+        if (!position) {
+          this.orphans++;
+          continue;
+        }
+        const dx = position.x - stroke.pts[0].x;
+        const dy = position.y - stroke.pts[0].y;
+        if (dx !== 0 || dy !== 0) {
+          for (const pt of stroke.pts) {
+            pt.x += dx;
+            pt.y += dy;
+          }
+        }
+      }
+    }
+
+    return strokes;
+  }
+
+  private scheduleSave(): void {
+    this.savePending = true;
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      void this.saveNow();
+    }, 700);
+  }
+
+  private async flushSave(): Promise<void> {
+    if (this.saveTimer !== null) {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    await this.saveNow();
+  }
+
+  private async saveNow(): Promise<void> {
+    if (this.destroyed && !this.engine) return;
+    if (!this.engine || !this.file) return;
+    if (!this.savePending && this.saveTimer === null) return;
+    this.savePending = false;
+
+    const doc: InkFile = {
+      version: 1,
+      kind: this.isPdf ? "pdf" : "markdown",
+      source: this.file.path,
+      pageWidth: this.pageWidth,
+      pageHeight: this.metrics.height,
+      pageTops: this.metrics.pageTops,
+      pageHeights: this.metrics.pageHeights,
+      updatedAt: Date.now(),
+      strokes: serializeStrokes(this.engine.strokes)
+    };
+
+    try {
+      await this.plugin.storage.save(this.file, doc);
+      this.saveFailed = false;
+    } catch (error) {
+      console.error("[mobile-ink] save failed", error);
+      if (!this.saveFailed) {
+        this.saveFailed = true;
+        new Notice("标注保存失败，请检查库目录写入权限。");
+      }
+    }
+  }
+
+  private destroyEngine(): void {
+    if (this.engine) {
+      this.engine.destroy();
+      this.engine = null;
+    }
+    if (this.tiles) {
+      this.tiles.destroy();
+      this.tiles = null;
+    }
+  }
+
+  private applyZoom(next: number): void {
+    const value = clamp(Math.round(next * 10) / 10, 0.5, 3);
+    if (Math.abs(value - this.zoom) < 0.001) return;
+    this.zoom = value;
+    this.pageEl.style.setProperty("zoom", String(value));
+    if (this.isPdf) this.resetPdfRenders();
+    this.tiles?.setZoom(value);
+    this.engine?.setZoom(value);
+    this.tiles?.sync(this.scrollEl.scrollTop / value, this.scrollEl.clientHeight / value);
+    this.updateToolbar();
+  }
+
+  private buildToolbar(): void {
+    this.toolbarEl.empty();
+
+    const toolsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-tools" });
+    const toolGroup = toolsRow.createDiv({ cls: "mia-group" });
+
+    const addTool = (tool: Tool, icon: string, label: string) => {
+      const btn = this.iconButton(toolGroup, icon, label, () => {
+        this.toolState.tool = tool;
+        if (tool !== "highlighter" && this.toolState.width > 24) this.toolState.width = 24;
+        this.updateToolbar();
+        this.engine?.scheduleLive();
+      });
+      btn.dataset.tool = tool;
+    };
+
+    addTool("pen", "pencil", "画笔");
+    addTool("highlighter", "highlighter", "荧光笔");
+    addTool("eraser", "eraser", "橡皮（整笔擦除）");
+
+    const colorGroup = toolsRow.createDiv({ cls: "mia-group mia-colors" });
+    for (const color of COLORS) {
+      const btn = colorGroup.createEl("button", {
+        cls: "mia-color",
+        attr: { type: "button", "aria-label": `颜色 ${color}` }
+      });
+      btn.style.setProperty("--swatch", color);
+      btn.dataset.color = color;
+      btn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.toolState.tool === "highlighter") {
+          this.toolState.highlighterColor = color;
+        } else {
+          this.toolState.color = color;
+          if (this.toolState.tool === "eraser") this.toolState.tool = "pen";
+        }
+        this.updateToolbar();
+      });
+    }
+
+    const widthGroup = toolsRow.createDiv({ cls: "mia-group mia-width" });
+    const range = widthGroup.createEl("input", {
+      attr: { type: "range", min: "1", max: "48", step: "0.5", "aria-label": "笔宽" }
+    });
+    const valueLabel = widthGroup.createSpan({ cls: "mia-width-value" });
+    range.addEventListener("input", () => {
+      const value = Number(range.value);
+      if (this.toolState.tool === "highlighter") {
+        this.toolState.highlighterWidth = value;
+      } else {
+        this.toolState.width = value;
+        this.toolState.tool = "pen";
+      }
+      valueLabel.setText(String(value));
+      this.updateToolbar();
+    });
+    this.widthRange = range;
+    this.widthLabel = valueLabel;
+
+    const actionsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-actions" });
+    this.iconButton(actionsRow, "undo-2", "撤销", () => {
+      this.engine?.undo();
+      this.updateToolbar();
+    });
+    this.iconButton(actionsRow, "redo-2", "重做", () => {
+      this.engine?.redo();
+      this.updateToolbar();
+    });
+    this.iconButton(actionsRow, "trash-2", "清空本页标注", () => {
+      this.engine?.clear();
+      this.updateToolbar();
+    });
+
+    const zoomGroup = actionsRow.createDiv({ cls: "mia-group" });
+    this.iconButton(zoomGroup, "zoom-out", "缩小", () => this.applyZoom(this.zoom - 0.2));
+    this.zoomLabel = zoomGroup.createSpan({ cls: "mia-zoom-label" });
+    this.iconButton(zoomGroup, "zoom-in", "放大", () => this.applyZoom(this.zoom + 0.2));
+
+    if (this.isPdf) {
+      const pageGroup = actionsRow.createDiv({ cls: "mia-group" });
+      this.iconButton(pageGroup, "chevron-left", "上一页", () => this.goToPage(-1));
+      this.pageLabel = pageGroup.createSpan({ cls: "mia-page-label" });
+      this.iconButton(pageGroup, "chevron-right", "下一页", () => this.goToPage(1));
+    }
+
+    const tail = actionsRow.createDiv({ cls: "mia-group mia-tail" });
+    this.iconButton(tail, "refresh-cw", "重新加载（笔记改动后按锚点重排）", () => {
+      const file = this.file;
+      if (file) void this.onLoadFile(file);
+    });
+    this.iconButton(tail, "x", "退出手写标注", () => this.exitView());
+  }
+
+  private widthRange: HTMLInputElement | null = null;
+  private widthLabel: HTMLElement | null = null;
+  private zoomLabel: HTMLElement | null = null;
+  private pageLabel: HTMLElement | null = null;
+
+  private iconButton(
+    parent: HTMLElement,
+    icon: string,
+    label: string,
+    onClick: () => void
+  ): HTMLButtonElement {
+    const btn = parent.createEl("button", {
+      cls: "mia-btn",
+      attr: { type: "button", "aria-label": label, title: label }
+    });
+    setIcon(btn, icon);
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onClick();
+    });
+    return btn;
+  }
+
+  private updateToolbar(): void {
+    if (!this.toolbarEl) return;
+
+    this.toolbarEl.querySelectorAll<HTMLElement>("[data-tool]").forEach((el) => {
+      el.toggleClass("is-active", el.dataset.tool === this.toolState.tool);
+    });
+
+    this.toolbarEl.querySelectorAll<HTMLElement>("[data-color]").forEach((el) => {
+      const active =
+        this.toolState.tool === "highlighter"
+          ? el.dataset.color === this.toolState.highlighterColor
+          : el.dataset.color === this.toolState.color;
+      el.toggleClass("is-active", active);
+    });
+
+    const width =
+      this.toolState.tool === "highlighter" ? this.toolState.highlighterWidth : this.toolState.width;
+    if (this.widthRange) {
+      this.widthRange.value = String(width);
+      this.widthRange.max = this.toolState.tool === "highlighter" ? "48" : "24";
+    }
+    if (this.widthLabel) this.widthLabel.setText(String(width));
+    if (this.zoomLabel) this.zoomLabel.setText(`${Math.round(this.zoom * 100)}%`);
+    this.updatePdfLabel();
+  }
+
+  private updatePdfLabel(): void {
+    if (!this.pageLabel || this.pdfPages.length === 0) return;
+    const y = this.scrollEl.scrollTop / this.zoom + 10;
+    let current = 1;
+    for (const page of this.pdfPages) {
+      if (page.top <= y) current = page.num;
+    }
+    this.pageLabel.setText(`${current} / ${this.pdfPages.length}`);
+  }
+
+  private goToPage(delta: number): void {
+    if (!this.isPdf || this.pdfPages.length === 0) return;
+    const y = this.scrollEl.scrollTop / this.zoom + 10;
+    let index = 0;
+    for (let i = 0; i < this.pdfPages.length; i++) {
+      if (this.pdfPages[i].top <= y) index = i;
+    }
+    const next = clamp(index + delta, 0, this.pdfPages.length - 1);
+    this.scrollEl.scrollTo({ top: this.pdfPages[next].top * this.zoom, behavior: "smooth" });
+  }
+
+  private exitView(): void {
+    const file = this.file;
+    if (!file) return;
+    void this.flushSave();
+    const type = file.extension === "pdf" ? "pdf" : "markdown";
+    void this.leaf.setViewState({ type, active: true, state: { file: file.path } });
+  }
+}

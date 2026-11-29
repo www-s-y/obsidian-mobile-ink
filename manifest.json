@@ -1,0 +1,9 @@
+{
+  "id": "mobile-ink-pencil",
+  "name": "Mobile Ink Pencil",
+  "version": "0.1.0",
+  "minAppVersion": "1.8.0",
+  "description": "Handwrite on Markdown notes and PDFs with Apple Pencil. Ink is stored in a separate file; the source note is never modified.",
+  "author": "mobile-ink",
+  "isDesktopOnly": false
+}
