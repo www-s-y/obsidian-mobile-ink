@@ -1,6 +1,6 @@
 {
   "name": "obsidian-mobile-ink",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Apple Pencil handwriting annotation for Markdown and PDF in Obsidian",
   "main": "main.js",
   "scripts": {

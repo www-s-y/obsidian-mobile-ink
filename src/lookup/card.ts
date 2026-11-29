@@ -37,6 +37,61 @@ export async function lookupWordResult(text: string): Promise<LookupResult> {
   };
 }
 
+/**
+ * Same as lookupWordResult but reports partial results, so the card can show the
+ * dictionary entry without waiting for the usually slower machine translation.
+ */
+export function lookupWordStreaming(
+  text: string,
+  onUpdate: (result: LookupResult) => void
+): Promise<LookupResult> {
+  const query = text.trim();
+  let entry: DictEntry | null = null;
+  let translation: string | null = null;
+  let dictError: unknown = null;
+  let translationError: unknown = null;
+  let pending = 2;
+
+  const snapshot = (): LookupResult => ({
+    query,
+    kind: "word",
+    directionLabel: "英 → 中",
+    entry,
+    translation,
+    dictError,
+    translationError
+  });
+
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      pending -= 1;
+      if (pending === 0) resolve(snapshot());
+    };
+
+    lookupDictionary(query)
+      .then((value) => {
+        entry = value;
+        dictError = null;
+        if (entry || translation) onUpdate(snapshot());
+      })
+      .catch((error) => {
+        dictError = error;
+      })
+      .then(finish);
+
+    translateText(query, "en", "zh-CN")
+      .then((value) => {
+        translation = value;
+        translationError = null;
+        if (entry || translation) onUpdate(snapshot());
+      })
+      .catch((error) => {
+        translationError = error;
+      })
+      .then(finish);
+  });
+}
+
 /** Sentence / phrase translation; errors are reported through the result. */
 export async function translateResult(text: string): Promise<LookupResult> {
   const query = text.trim();

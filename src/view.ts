@@ -57,7 +57,16 @@ export class InkView extends FileView {
   private lookupLabelEl: HTMLElement | null = null;
   private builtLookupEnabled = true;
   private lastSelection = "";
-  private lookupStart: { id: number; x: number; y: number; time: number; type: string } | null = null;
+  private lookupStart: {
+    id: number;
+    x: number;
+    y: number;
+    lastX: number;
+    lastY: number;
+    time: number;
+    type: string;
+    scrollTop: number;
+  } | null = null;
 
   private tiles: TileLayer | null = null;
   private engine: InkEngine | null = null;
@@ -491,6 +500,7 @@ export class InkView extends FileView {
 
   private async renderPdfPage(item: PdfPage): Promise<void> {
     if (item.rendered || item.rendering) return;
+    if (!item.textItems) void this.pdfTextFor(item);
     item.rendering = true;
     const token = ++item.renderToken;
     let dpr = Math.min((window.devicePixelRatio || 1) * Math.min(this.zoom, 2), 2.5);
@@ -934,7 +944,10 @@ export class InkView extends FileView {
   private onLookupPointerDown = (event: PointerEvent): void => {
     if (!this.lookupMode) return;
     if (this.lookupStart) {
-      if (Date.now() - this.lookupStart.time < 3000) return;
+      const current = this.lookupStart;
+      const stale = Date.now() - current.time > 3000;
+      const penReplacesTouch = event.pointerType === "pen" && current.type !== "pen";
+      if (!stale && !penReplacesTouch) return;
       this.lookupStart = null;
     }
     if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -943,8 +956,11 @@ export class InkView extends FileView {
       id: event.pointerId,
       x: event.clientX,
       y: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
       time: Date.now(),
-      type: event.pointerType
+      type: event.pointerType,
+      scrollTop: this.scrollEl.scrollTop
     };
 
     if (event.pointerType !== "touch") {
@@ -959,6 +975,8 @@ export class InkView extends FileView {
 
   private onLookupPointerMove = (event: PointerEvent): void => {
     if (!this.lookupStart || event.pointerId !== this.lookupStart.id) return;
+    this.lookupStart.lastX = event.clientX;
+    this.lookupStart.lastY = event.clientY;
     if (event.pointerType !== "touch") event.preventDefault();
   };
 
@@ -969,10 +987,14 @@ export class InkView extends FileView {
     this.releaseLookupCapture(event.pointerId);
     if (!this.lookupMode) return;
 
+    if (start.type === "touch" && Math.abs(this.scrollEl.scrollTop - start.scrollTop) > 2) {
+      // the finger scrolled the page, so this was not a selection
+      return;
+    }
+
     const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
     const quick = Date.now() - start.time < 260;
-    if (start.type === "touch" && distance > 10) return;
-    if (distance > 220) return;
+    if (distance > 4000) return;
 
     if (distance <= 12 || (quick && distance <= 26)) {
       void this.lookupAtPoint(event.clientX, event.clientY);
@@ -982,9 +1004,16 @@ export class InkView extends FileView {
   };
 
   private onLookupPointerCancel = (event: PointerEvent): void => {
-    if (!this.lookupStart || event.pointerId !== this.lookupStart.id) return;
+    const start = this.lookupStart;
+    if (!start || event.pointerId !== start.id) return;
     this.lookupStart = null;
     this.releaseLookupCapture(event.pointerId);
+    if (!this.lookupMode) return;
+
+    const distance = Math.hypot(start.lastX - start.x, start.lastY - start.y);
+    if (start.type !== "touch" && distance > 12) {
+      void this.lookupInRange(start.x, start.y, start.lastX, start.lastY);
+    }
   };
 
   private releaseLookupCapture(pointerId: number): void {

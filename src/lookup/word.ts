@@ -112,24 +112,55 @@ function caretAt(x: number, y: number): { node: Node; offset: number } | null {
   return null;
 }
 
+/**
+ * Caret lookup with a small search radius: pen gestures often end a few pixels
+ * outside the glyph box (line gaps, padding, jitter).
+ */
+function caretNear(
+  root: HTMLElement,
+  x: number,
+  y: number,
+  radius = 18
+): { node: Node; offset: number } | null {
+  const steps = [0, -4, 4, -10, 10, -18, 18, -26, 26, -34, 34].filter(
+    (step) => Math.abs(step) <= radius
+  );
+  const offsets: Array<[number, number]> = [[0, 0]];
+  for (const step of steps) {
+    if (step === 0) continue;
+    offsets.push([0, step], [step, 0], [step, step]);
+  }
+
+  for (const [dx, dy] of offsets) {
+    const caret = caretAt(x + dx, y + dy);
+    if (caret && caret.node.nodeType === Node.TEXT_NODE && root.contains(caret.node)) {
+      return caret;
+    }
+  }
+  return null;
+}
+
 /** The word under a client-space point inside `root`. */
 export function wordAtPoint(root: HTMLElement, x: number, y: number): TextHit | null {
-  const caret = caretAt(x, y);
-  if (!caret || caret.node.nodeType !== Node.TEXT_NODE) return null;
-  if (!root.contains(caret.node)) return null;
+  try {
+    const caret = caretNear(root, x, y);
+    if (!caret || caret.node.nodeType !== Node.TEXT_NODE) return null;
 
-  const node = caret.node as Text;
-  const span = expandWordInText(node.data, caret.offset);
-  if (!span) return null;
+    const node = caret.node as Text;
+    const span = expandWordInText(node.data, caret.offset);
+    if (!span) return null;
 
-  const range = document.createRange();
-  range.setStart(node, span.start);
-  range.setEnd(node, span.end);
-  const raw = node.data.slice(span.start, span.end);
-  const text = raw.trim();
-  if (!text) return null;
+    const range = document.createRange();
+    range.setStart(node, span.start);
+    range.setEnd(node, span.end);
+    const raw = node.data.slice(span.start, span.end);
+    const text = raw.trim();
+    if (!text) return null;
 
-  return { text, rect: range.getBoundingClientRect() };
+    return { text, rect: range.getBoundingClientRect() };
+  } catch {
+    return null;
+  }
 }
 
 /** Text between two client-space points, used when the pen drags over a phrase. */
@@ -140,11 +171,24 @@ export function textBetweenPoints(
   x2: number,
   y2: number
 ): TextHit | null {
-  const a = caretAt(x1, y1);
-  const b = caretAt(x2, y2);
+  try {
+    return textBetweenPointsUnsafe(root, x1, y1, x2, y2);
+  } catch {
+    return null;
+  }
+}
+
+function textBetweenPointsUnsafe(
+  root: HTMLElement,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): TextHit | null {
+  const a = caretNear(root, x1, y1, 30);
+  const b = caretNear(root, x2, y2, 30);
   if (!a || !b) return null;
   if (a.node.nodeType !== Node.TEXT_NODE || b.node.nodeType !== Node.TEXT_NODE) return null;
-  if (!root.contains(a.node) || !root.contains(b.node)) return null;
 
   const first = document.createRange();
   first.setStart(a.node, a.offset);

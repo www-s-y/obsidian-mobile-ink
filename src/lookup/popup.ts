@@ -1,6 +1,6 @@
 import { Notice } from "obsidian";
 import { isDictionaryCandidate } from "./api";
-import { copyText, lookupWordResult, renderLookupResult, translateResult } from "./card";
+import { copyText, lookupWordStreaming, renderLookupResult, translateResult } from "./card";
 
 export type PopupAnchor = {
   left: number;
@@ -90,6 +90,7 @@ export function showLookupPopup(options: PopupOptions): void {
     el.addClass("is-placed");
   };
 
+  place();
   window.requestAnimationFrame(place);
   window.setTimeout(() => {
     if (el.isConnected) el.addClass("is-interactive");
@@ -124,20 +125,35 @@ export function showLookupPopup(options: PopupOptions): void {
   };
 
   const query = options.text.trim();
-  const run = isDictionaryCandidate(query) ? lookupWordResult(query) : translateResult(query);
+  const paint = (result: Parameters<typeof renderLookupResult>[1]): void => {
+    if (!el.isConnected) return;
+    renderLookupResult(body, result, true);
+    place();
+  };
 
-  void run
-    .then((result) => {
-      if (!popupEl || !el.isConnected) return;
-      renderLookupResult(body, result, true);
-      window.requestAnimationFrame(place);
-    })
-    .catch((error) => {
+  if (isDictionaryCandidate(query)) {
+    void lookupWordStreaming(query, paint).catch((error) => {
       if (!el.isConnected) return;
       body.empty();
-      body.createDiv({ cls: "mia-lookup-error", text: error instanceof Error ? error.message : "查询失败" });
-      window.requestAnimationFrame(place);
+      body.createDiv({
+        cls: "mia-lookup-error",
+        text: error instanceof Error ? error.message : "查询失败"
+      });
+      place();
     });
+  } else {
+    void translateResult(query)
+      .then(paint)
+      .catch((error) => {
+        if (!el.isConnected) return;
+        body.empty();
+        body.createDiv({
+          cls: "mia-lookup-error",
+          text: error instanceof Error ? error.message : "查询失败"
+        });
+        place();
+      });
+  }
 }
 
 function shorten(text: string): string {

@@ -129,19 +129,55 @@ export function textInPdfBox(
   x2: number,
   y2: number
 ): PdfHit | null {
-  const left = Math.min(x1, x2) - 4;
-  const right = Math.max(x1, x2) + 4;
-  const top = Math.min(y1, y2) - 4;
-  const bottom = Math.max(y1, y2) + 4;
+  const rawTop = Math.min(y1, y2);
+  const rawBottom = Math.max(y1, y2);
+  const rawLeft = Math.min(x1, x2);
+  const rawRight = Math.max(x1, x2);
 
-  const hits = items
-    .filter((item) => {
-      const itop = itemTop(item);
+  const left = rawLeft - 6;
+  const right = rawRight + 6;
+  const top = rawTop - 12;
+  const bottom = rawBottom + 20;
+  const strokeCenter = (rawTop + rawBottom) / 2;
+
+  const candidates = items.filter((item) => {
+    const itop = itemTop(item);
+    const ibottom = itemBottom(item);
+    return ibottom >= top && itop <= bottom && item.x + item.width >= left && item.x <= right;
+  });
+  if (candidates.length === 0) return null;
+
+  const thin = rawBottom - rawTop < 22 && rawRight - rawLeft > (rawBottom - rawTop) * 1.6;
+  let selected = candidates;
+
+  if (thin) {
+    // a thin horizontal stroke is most likely an underline: take the line just above it
+    let anchor = -Infinity;
+    for (const item of candidates) {
       const ibottom = itemBottom(item);
-      return ibottom >= top && itop <= bottom && item.x + item.width >= left && item.x <= right;
-    })
-    .sort((a, b) => (Math.abs(a.y - b.y) > 3 ? a.y - b.y : a.x - b.x));
+      if (item.y <= rawTop + 4 && ibottom > anchor) {
+        anchor = ibottom;
+      }
+    }
 
+    if (anchor > -Infinity) {
+      selected = candidates.filter(
+        (item) => Math.abs(itemBottom(item) - anchor) <= Math.max(6, item.height * 0.5)
+      );
+    } else {
+      let nearest = Infinity;
+      for (const item of candidates) {
+        nearest = Math.min(nearest, Math.abs((itemTop(item) + itemBottom(item)) / 2 - strokeCenter));
+      }
+      const tolerance = Math.max(10, (candidates[0].height || 12) * 1.1);
+      selected = candidates.filter(
+        (item) =>
+          Math.abs((itemTop(item) + itemBottom(item)) / 2 - strokeCenter) <= nearest + tolerance
+      );
+    }
+  }
+
+  const hits = selected.sort((a, b) => (Math.abs(a.y - b.y) > 3 ? a.y - b.y : a.x - b.x));
   if (hits.length === 0) return null;
 
   let text = "";

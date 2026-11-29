@@ -557,8 +557,8 @@ body.is-mobile .mia-lookup-result {
   border: 1px solid var(--background-modifier-border);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.26);
   opacity: 0;
-  transform: translateY(-4px);
-  transition: opacity 0.12s ease, transform 0.12s ease;
+  transform: translateY(-3px);
+  transition: opacity 0.09s ease, transform 0.09s ease;
   pointer-events: none;
 }
 
