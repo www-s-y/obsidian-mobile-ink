@@ -8,6 +8,7 @@ export type MobileInkSettings = {
   eraserRadius: number;
   storageFolder: string;
   hasShownHint: boolean;
+  enableLookup: boolean;
 };
 
 export const DEFAULT_SETTINGS: MobileInkSettings = {
@@ -16,7 +17,8 @@ export const DEFAULT_SETTINGS: MobileInkSettings = {
   highlighterWidth: 16,
   eraserRadius: 18,
   storageFolder: "Ink Annotations",
-  hasShownHint: false
+  hasShownHint: false,
+  enableLookup: true
 };
 
 export class MobileInkSettingTab extends PluginSettingTab {
@@ -31,6 +33,17 @@ export class MobileInkSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     containerEl.createEl("h2", { text: "Mobile Ink Pencil" });
+
+    new Setting(containerEl)
+      .setName("启用查词 / 翻译")
+      .setDesc("使用免费的 dictionaryapi.dev 与 MyMemory。查询时只发送你输入或选中的文字，不会上传笔记正文。")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.enableLookup).onChange(async (value) => {
+          this.plugin.settings.enableLookup = value;
+          await this.plugin.saveSettings();
+          this.plugin.applySettingsToViews();
+        })
+      );
 
     new Setting(containerEl)
       .setName("手指书写")

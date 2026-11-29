@@ -1,0 +1,244 @@
+export type DictDefinition = {
+  definition: string;
+  example?: string;
+};
+
+export type DictMeaning = {
+  partOfSpeech: string;
+  definitions: DictDefinition[];
+};
+
+export type DictEntry = {
+  word: string;
+  phonetic?: string;
+  audio?: string;
+  meanings: DictMeaning[];
+};
+
+export type LookupErrorCode = "network" | "not-found" | "quota" | "service" | "empty";
+
+export class LookupError extends Error {
+  constructor(
+    public readonly code: LookupErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = "LookupError";
+  }
+}
+
+type Direction = {
+  from: "en" | "zh-CN";
+  to: "en" | "zh-CN";
+  label: string;
+};
+
+const DICT_URL = "https://api.dictionaryapi.dev/api/v2/entries/en/";
+const MM_URL = "https://api.mymemory.translated.net/get";
+const MAX_CHUNK = 480;
+const REQUEST_TIMEOUT = 12000;
+
+const dictCache = new Map<string, DictEntry | null>();
+const translationCache = new Map<string, string>();
+
+export function isDictionaryCandidate(text: string): boolean {
+  const value = text.trim();
+  if (!value || value.length > 48) return false;
+  if (/[\u4e00-\u9fff]/.test(value)) return false;
+  return /^[A-Za-z][A-Za-z'’.-]*(?:\s+[A-Za-z][A-Za-z'’.-]*){0,2}$/.test(value);
+}
+
+export function detectDirection(text: string): Direction {
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+  return cjk > 0
+    ? { from: "zh-CN", to: "en", label: "中 → 英" }
+    : { from: "en", to: "zh-CN", label: "英 → 中" };
+}
+
+/** Split by characters, preferring sentence/space boundaries. Never drops characters. */
+export function splitText(text: string, max = MAX_CHUNK): string[] {
+  if (text.length <= max) return text ? [text] : [];
+  const chunks: string[] = [];
+  let rest = text;
+
+  while (rest.length > max) {
+    const window = rest.slice(0, max);
+    const breakIndex = Math.max(
+      window.lastIndexOf("。"),
+      window.lastIndexOf("！"),
+      window.lastIndexOf("？"),
+      window.lastIndexOf("."),
+      window.lastIndexOf("!"),
+      window.lastIndexOf("?"),
+      window.lastIndexOf("\n"),
+      window.lastIndexOf(" ")
+    );
+    const cut = breakIndex > max - 100 ? breakIndex + 1 : max;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+async function fetchWithTimeout(url: string, timeout = REQUEST_TIMEOUT): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    return await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: "application/json" }
+    });
+  } catch (error) {
+    if ((error as { name?: string } | null)?.name === "AbortError") {
+      throw new LookupError("network", "请求超时，请检查网络。");
+    }
+    throw new LookupError("network", "网络不可用，请检查连接。");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function decodeEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, " ");
+}
+
+export async function lookupDictionary(word: string): Promise<DictEntry> {
+  const key = word.trim().toLowerCase();
+  if (dictCache.has(key)) {
+    const cached = dictCache.get(key);
+    if (cached) return cached;
+    throw new LookupError("not-found", "词典未收录这个词。");
+  }
+
+  const response = await fetchWithTimeout(`${DICT_URL}${encodeURIComponent(key)}`);
+  if (response.status === 404) {
+    dictCache.set(key, null);
+    throw new LookupError("not-found", "词典未收录这个词。");
+  }
+  if (!response.ok) {
+    throw new LookupError("service", `词典服务返回 ${response.status}。`);
+  }
+
+  let data: any;
+  try {
+    data = await response.json();
+  } catch {
+    throw new LookupError("service", "词典返回的数据无法解析。");
+  }
+
+  const entry = Array.isArray(data) ? data[0] : null;
+  if (!entry) {
+    dictCache.set(key, null);
+    throw new LookupError("not-found", "词典未收录这个词。");
+  }
+
+  const phonetic =
+    (typeof entry.phonetic === "string" && entry.phonetic) ||
+    (Array.isArray(entry.phonetics)
+      ? entry.phonetics.find((item: any) => typeof item?.text === "string" && item.text)?.text
+      : "") ||
+    "";
+
+  let audio =
+    (Array.isArray(entry.phonetics)
+      ? entry.phonetics.find((item: any) => typeof item?.audio === "string" && item.audio)?.audio
+      : "") || "";
+  if (audio.startsWith("//")) audio = `https:${audio}`;
+  else if (audio.startsWith("/")) audio = `https://api.dictionaryapi.dev${audio}`;
+
+  const meanings: DictMeaning[] = Array.isArray(entry.meanings)
+    ? entry.meanings.slice(0, 3).map((meaning: any) => ({
+        partOfSpeech: typeof meaning?.partOfSpeech === "string" ? meaning.partOfSpeech : "",
+        definitions: Array.isArray(meaning?.definitions)
+          ? meaning.definitions.slice(0, 4).map((definition: any) => ({
+              definition: typeof definition?.definition === "string" ? definition.definition : "",
+              example: typeof definition?.example === "string" ? definition.example : undefined
+            }))
+          : []
+      }))
+    : [];
+
+  const result: DictEntry = {
+    word: typeof entry.word === "string" && entry.word ? entry.word : word.trim(),
+    phonetic,
+    audio,
+    meanings
+  };
+  dictCache.set(key, result);
+  return result;
+}
+
+export async function translateText(text: string, from: string, to: string): Promise<string> {
+  const source = text.trim();
+  if (!source) throw new LookupError("empty", "没有可翻译的内容。");
+
+  const cacheKey = `${from}|${to}|${source}`;
+  const cached = translationCache.get(cacheKey);
+  if (cached) return cached;
+
+  const chunks = splitText(source, MAX_CHUNK);
+  const parts: string[] = [];
+
+  for (const chunk of chunks) {
+    const url = `${MM_URL}?q=${encodeURIComponent(chunk)}&langpair=${encodeURIComponent(`${from}|${to}`)}`;
+    const response = await fetchWithTimeout(url);
+
+    let data: any = null;
+    try {
+      data = await response.json();
+    } catch {
+      if (response.status === 429) {
+        throw new LookupError("quota", "翻译服务请求过于频繁，请稍后再试。");
+      }
+      throw new LookupError("service", "翻译服务暂时不可用。");
+    }
+
+    const status = Number(data?.responseStatus ?? 0);
+    const details = String(data?.responseDetails ?? "");
+    const translated = String(data?.responseData?.translatedText ?? "");
+
+    if (data?.quotaFinished) {
+      throw new LookupError("quota", "今日免费翻译额度已用完。");
+    }
+    if (status !== 200) {
+      if (/QUERY LENGTH LIMIT/i.test(details)) {
+        throw new LookupError("service", "文本超过单次翻译长度限制。");
+      }
+      if (/MYMEMORY WARNING|QUOTA/i.test(details) || status === 429) {
+        throw new LookupError("quota", "今日免费翻译额度可能已用完。");
+      }
+      throw new LookupError("service", details || `翻译服务返回 ${status}。`);
+    }
+    if (!translated) {
+      throw new LookupError("service", "翻译服务没有返回内容。");
+    }
+    if (/MYMEMORY WARNING|QUERY LENGTH LIMIT|PLEASE SELECT TWO DISTINCT/i.test(translated)) {
+      throw new LookupError("quota", translated);
+    }
+
+    parts.push(decodeEntities(translated));
+    if (chunks.length > 1) {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+  }
+
+  const result = parts.join(from === "en" ? " " : "");
+  translationCache.set(cacheKey, result);
+  return result;
+}
+
+export function clearLookupCache(): void {
+  dictCache.clear();
+  translationCache.clear();
+}

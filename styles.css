@@ -52,6 +52,29 @@
   height: auto;
 }
 
+.mia-bg.mia-select-mode,
+.mia-bg.mia-select-mode * {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.mia-select-badge {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .mia-bg table {
   max-width: 100%;
 }
@@ -337,4 +360,168 @@ body.is-mobile .mia-page-label {
 body.is-mobile .mia-color {
   width: 26px;
   height: 26px;
+}
+
+/* Lookup / translation modal */
+
+.mia-lookup-modal {
+  width: min(560px, calc(100vw - 24px));
+}
+
+.mia-lookup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mia-lookup-input {
+  width: 100%;
+  min-height: 72px;
+  resize: vertical;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.mia-lookup-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.mia-lookup-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mia-lookup-result {
+  max-height: 46vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.mia-lookup-loading {
+  padding: 12px 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.mia-lookup-error {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-error);
+}
+
+.mia-lookup-note {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mia-lookup-footer {
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 8px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-faint);
+}
+
+.mia-word-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mia-word-title {
+  font-size: 24px;
+  font-weight: 500;
+}
+
+.mia-word-phonetic {
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+.mia-audio-btn,
+.mia-copy-btn {
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.mia-word-translation {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0 4px;
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.mia-word-missing {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mia-meaning {
+  margin-top: 12px;
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 8px;
+}
+
+.mia-pos {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-style: italic;
+  color: var(--text-accent);
+}
+
+.mia-def {
+  margin: 6px 0;
+}
+
+.mia-def-text {
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.mia-def-example {
+  margin-top: 2px;
+  font-size: 13px;
+  font-style: italic;
+  color: var(--text-muted);
+}
+
+.mia-translation-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mia-translation-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mia-translation-dir {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mia-translation {
+  font-size: 16px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+
+body.is-mobile .mia-lookup-modal {
+  width: calc(100vw - 16px);
+}
+
+body.is-mobile .mia-lookup-result {
+  max-height: 40vh;
 }

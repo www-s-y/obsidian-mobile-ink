@@ -11,6 +11,7 @@ import type MobileInkPlugin from "./main";
 import { InkEngine } from "./ink/engine";
 import { TileLayer } from "./ink/tiles";
 import { anchorForPoint, buildBlocks, resolveAnchor } from "./md/anchor";
+import { LookupModal } from "./lookup/modal";
 import { deserializeStrokes, serializeStrokes } from "./storage";
 import { InkFile, MdBlock, PageMetrics, Stroke, Tool, ToolState } from "./types";
 import { clamp, nextFrame, waitForImages } from "./util";
@@ -46,6 +47,11 @@ export class InkView extends FileView {
   private liveCanvas!: HTMLCanvasElement;
   private toolbarEl!: HTMLElement;
   private statusEl: HTMLElement | null = null;
+  private selectMode = false;
+  private selectBadge: HTMLElement | null = null;
+  private selectLabelEl: HTMLElement | null = null;
+  private builtLookupEnabled = true;
+  private lastSelection = "";
 
   private tiles: TileLayer | null = null;
   private engine: InkEngine | null = null;
@@ -109,6 +115,19 @@ export class InkView extends FileView {
     this.toolState.allowFinger = this.plugin.settings.allowFingerDrawing;
     this.toolState.eraserRadius = this.plugin.settings.eraserRadius;
     this.toolState.highlighterWidth = this.plugin.settings.highlighterWidth;
+
+    if (!this.plugin.settings.enableLookup && this.selectMode) {
+      this.selectMode = false;
+      this.lastSelection = "";
+      this.bgEl?.removeClass("mia-select-mode");
+      this.engine?.setInputEnabled(true);
+      window.getSelection()?.removeAllRanges();
+      this.updateSelectBadge();
+    }
+
+    if (this.toolbarEl && this.builtLookupEnabled !== this.plugin.settings.enableLookup) {
+      this.buildToolbar();
+    }
     this.updateToolbar();
   }
 
@@ -134,6 +153,10 @@ export class InkView extends FileView {
         }
       }, 450);
     });
+    this.registerDomEvent(document, "selectionchange", () => {
+      const text = this.getSelectedText();
+      if (text) this.lastSelection = text;
+    });
     return Promise.resolve();
   }
 
@@ -150,6 +173,10 @@ export class InkView extends FileView {
     this.zoom = 1;
     this.saveFailed = false;
     this.renderFailed = false;
+    this.selectMode = false;
+    this.selectBadge = null;
+    this.lastSelection = "";
+    window.getSelection()?.removeAllRanges();
 
     this.contentEl.empty();
     this.contentEl.addClass("mia-view");
@@ -226,12 +253,20 @@ export class InkView extends FileView {
     this.currentFile = null;
     this.destroyEngine();
     this.disposePdf();
+    this.selectMode = false;
+    this.selectBadge = null;
+    this.lastSelection = "";
+    window.getSelection()?.removeAllRanges();
     this.contentEl.removeClass("mia-view");
     await super.onUnloadFile(file);
   }
 
   onunload(): void {
     this.loadToken++;
+    this.selectMode = false;
+    this.selectBadge?.remove();
+    this.selectBadge = null;
+    window.getSelection()?.removeAllRanges();
     void this.saveNow();
     this.destroyEngine();
     this.disposePdf();
@@ -698,6 +733,7 @@ export class InkView extends FileView {
         icon,
         label,
         () => {
+          if (this.selectMode) this.toggleSelectMode();
           this.toolState.tool = tool;
           if (tool !== "highlighter" && this.toolState.width > 24) this.toolState.width = 24;
           this.updateToolbar();
@@ -724,6 +760,7 @@ export class InkView extends FileView {
       btn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (this.selectMode) this.toggleSelectMode();
         if (this.toolState.tool === "highlighter") {
           this.toolState.highlighterColor = color;
         } else {
@@ -742,6 +779,7 @@ export class InkView extends FileView {
     const valueLabel = widthGroup.createSpan({ cls: "mia-width-value" });
     range.addEventListener("input", () => {
       const value = Number(range.value);
+      if (this.selectMode) this.toggleSelectMode();
       if (this.toolState.tool === "highlighter") {
         this.toolState.highlighterWidth = value;
       } else {
@@ -755,6 +793,24 @@ export class InkView extends FileView {
     this.widthLabel = valueLabel;
 
     const actionsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-actions" });
+    this.selectLabelEl = null;
+    if (this.plugin.settings.enableLookup) {
+      const lookupGroup = actionsRow.createDiv({ cls: "mia-group" });
+      this.iconButton(lookupGroup, "book-open", "查词 / 翻译", () => this.openLookup(), "查词");
+      if (!this.isPdf) {
+        const selectBtn = this.iconButton(
+          lookupGroup,
+          "text-select",
+          "选择文字（用手指拖动）",
+          () => this.toggleSelectMode(),
+          "选词"
+        );
+        selectBtn.dataset.select = "1";
+        this.selectLabelEl = selectBtn.querySelector<HTMLElement>(".mia-btn-label");
+      }
+    }
+    this.builtLookupEnabled = this.plugin.settings.enableLookup;
+
     this.iconButton(actionsRow, "undo-2", "撤销", () => {
       this.engine?.undo();
       this.updateToolbar();
@@ -795,6 +851,52 @@ export class InkView extends FileView {
     const height = this.toolbarEl.getBoundingClientRect().height;
     if (height > 0) {
       this.scrollEl.style.paddingBottom = `${Math.ceil(height + 32)}px`;
+    }
+  }
+
+  private openLookup(): void {
+    const current = this.getSelectedText();
+    const selection = current || this.lastSelection;
+    this.lastSelection = "";
+    const hint = this.isPdf
+      ? "PDF 暂不支持直接选词：可先在原生 PDF 视图复制文本，再回来点「粘贴」。"
+      : "";
+    new LookupModal(this.app, selection, hint).open();
+  }
+
+  private getSelectedText(): string {
+    if (!this.bgEl) return "";
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return "";
+    const anchor = selection.anchorNode;
+    if (!anchor || !this.bgEl.contains(anchor)) return "";
+    return selection.toString().trim();
+  }
+
+  private toggleSelectMode(): void {
+    if (this.isPdf) return;
+    this.selectMode = !this.selectMode;
+    this.bgEl.toggleClass("mia-select-mode", this.selectMode);
+    this.engine?.setInputEnabled(!this.selectMode);
+    if (!this.selectMode) {
+      this.lastSelection = "";
+      window.getSelection()?.removeAllRanges();
+    }
+    this.updateSelectBadge();
+    this.updateToolbar();
+    if (this.selectMode) {
+      new Notice("用手指拖动选择文字，然后点「查词」。", 5000);
+    }
+  }
+
+  private updateSelectBadge(): void {
+    this.selectBadge?.remove();
+    this.selectBadge = null;
+    if (this.selectMode) {
+      this.selectBadge = this.rootEl.createDiv({
+        cls: "mia-select-badge",
+        text: "选词模式 · 用手指拖动选择"
+      });
     }
   }
 
@@ -850,6 +952,13 @@ export class InkView extends FileView {
           : el.dataset.color === this.toolState.color;
       el.toggleClass("is-active", active);
     });
+
+    this.toolbarEl.querySelectorAll<HTMLElement>("[data-select]").forEach((el) => {
+      el.toggleClass("is-active", this.selectMode);
+    });
+    if (this.selectLabelEl) {
+      this.selectLabelEl.setText(this.selectMode ? "完成" : "选词");
+    }
 
     const width =
       this.toolState.tool === "highlighter" ? this.toolState.highlighterWidth : this.toolState.width;

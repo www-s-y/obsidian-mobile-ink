@@ -35,6 +35,7 @@ export class InkEngine {
   private liveHasContent = false;
   private zoom = 1;
   private metrics: PageMetrics = { width: 0, height: 0 };
+  private inputEnabled = true;
   private destroyed = false;
 
   constructor(private readonly options: EngineOptions) {
@@ -58,6 +59,19 @@ export class InkEngine {
     this.metrics = metrics;
     this.liveReset = true;
     this.scheduleLive();
+  }
+
+  setInputEnabled(enabled: boolean): void {
+    if (this.inputEnabled === enabled) return;
+    this.inputEnabled = enabled;
+    if (!enabled) {
+      this.active = null;
+      this.erasing = false;
+      this.erasePushedHistory = false;
+      this.activePointerId = -1;
+      this.liveReset = true;
+      this.scheduleLive();
+    }
   }
 
   refreshSize(): void {
@@ -111,6 +125,7 @@ export class InkEngine {
    * stop touch gestures from scrolling the page under the nib.
    */
   private onTouchStart = (event: TouchEvent): void => {
+    if (!this.inputEnabled) return;
     if (this.tool.allowFinger) return;
     const penActive = this.activePointerId !== -1;
     const penRecent = Date.now() - this.lastPenAt < TOUCH_SCROLL_BLOCK_MS;
@@ -158,6 +173,7 @@ export class InkEngine {
 
   private onPointerDown = (event: PointerEvent): void => {
     if (this.destroyed) return;
+    if (!this.inputEnabled) return;
     if (this.activePointerId !== -1) return;
 
     if (event.pointerType === "mouse" && event.button !== 0) return;
