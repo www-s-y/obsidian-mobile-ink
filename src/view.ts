@@ -72,10 +72,13 @@ export class InkView extends FileView {
     time: number;
     type: string;
     scrollTop: number;
+    seq: number;
   } | null = null;
   private lassoEl: SVGSVGElement | null = null;
   private lassoLine: SVGPolylineElement | null = null;
   private lassoPoints: Array<{ x: number; y: number }> = [];
+  private lookupPenAt = 0;
+  private lookupSeq = 0;
 
   private tiles: TileLayer | null = null;
   private engine: InkEngine | null = null;
@@ -319,6 +322,10 @@ export class InkView extends FileView {
     this.pageEl.addEventListener("pointermove", this.onLookupPointerMove, true);
     this.pageEl.addEventListener("pointerup", this.onLookupPointerUp, true);
     this.pageEl.addEventListener("pointercancel", this.onLookupPointerCancel, true);
+    this.scrollEl.addEventListener("touchstart", this.onLookupTouchStart, {
+      capture: true,
+      passive: false
+    });
     this.pageEl.addEventListener(
       "click",
       (event) => {
@@ -954,6 +961,20 @@ export class InkView extends FileView {
     }
   }
 
+  private onLookupTouchStart = (event: TouchEvent): void => {
+    if (!this.lookupMode) return;
+    if (this.lookupStart && Date.now() - this.lookupStart.time > 3000) {
+      this.lookupStart = null;
+      this.pageEl.classList.remove("is-pen-active");
+    }
+    const penActive = this.lookupStart?.type === "pen";
+    const penRecent = Date.now() - this.lookupPenAt < 900;
+    // Palm touches must not scroll the page while the Pencil is selecting.
+    if ((penActive || penRecent) && event.cancelable) {
+      event.preventDefault();
+    }
+  };
+
   private onLookupPointerDown = (event: PointerEvent): void => {
     if (!this.lookupMode) return;
     if (this.lookupStart) {
@@ -965,6 +986,15 @@ export class InkView extends FileView {
     }
     if (event.pointerType === "mouse" && event.button !== 0) return;
 
+    if (event.pointerType === "pen") {
+      this.lookupPenAt = Date.now();
+      this.pageEl.classList.add("is-pen-active");
+    } else if (event.pointerType === "touch" && Date.now() - this.lookupPenAt < 900) {
+      // the palm landed right after the pen; ignore it completely
+      return;
+    }
+
+    this.lookupSeq += 1;
     this.lookupStart = {
       id: event.pointerId,
       x: event.clientX,
@@ -973,11 +1003,15 @@ export class InkView extends FileView {
       lastY: event.clientY,
       time: Date.now(),
       type: event.pointerType,
-      scrollTop: this.scrollEl.scrollTop
+      scrollTop: this.scrollEl.scrollTop,
+      seq: this.lookupSeq
     };
     this.clearLasso(0);
 
     if (event.pointerType !== "touch") {
+      // Same as the writing engine: this is what keeps the Pencil from panning
+      // the page mid-gesture, which otherwise cancels the lasso halfway through.
+      event.preventDefault();
       try {
         this.pageEl.setPointerCapture(event.pointerId);
       } catch {
@@ -991,8 +1025,17 @@ export class InkView extends FileView {
     if (!start || event.pointerId !== start.id) return;
     start.lastX = event.clientX;
     start.lastY = event.clientY;
-    if (event.pointerType === "touch") return;
-    event.preventDefault();
+
+    if (event.pointerType === "touch") {
+      // Fingers keep native scrolling; only a gesture the browser has not
+      // claimed yet is treated as a selection.
+      if (Math.abs(this.scrollEl.scrollTop - start.scrollTop) > 2) {
+        this.clearLasso(0);
+        return;
+      }
+    } else {
+      event.preventDefault();
+    }
 
     if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) return;
     this.ensureLasso();
@@ -1007,6 +1050,8 @@ export class InkView extends FileView {
     if (!start || event.pointerId !== start.id) return;
     this.lookupStart = null;
     this.releaseLookupCapture(event.pointerId);
+    if (start.type === "pen") this.markPenReleased();
+
     if (!this.lookupMode) {
       this.clearLasso(0);
       return;
@@ -1023,19 +1068,36 @@ export class InkView extends FileView {
 
     const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
     const quick = Date.now() - start.time < 260;
+    const pathLength = this.polygonLength(polygon);
     if (distance > 4000) return;
 
-    if (distance <= 12 || (quick && distance <= 26)) {
-      void this.lookupAtPoint(event.clientX, event.clientY);
+    // A fast little scribble is still a tap, but a circle must never become one.
+    if ((distance <= 12 || (quick && distance <= 26)) && pathLength < 40) {
+      void this.lookupAtPoint(event.clientX, event.clientY, start.seq);
       return;
     }
 
     const bounds = this.polygonBounds(polygon);
-    if (bounds && bounds.height >= 16 && polygon.length >= 4) {
-      void this.lookupLasso(polygon);
+    if (!bounds) {
+      void this.lookupInRange(start.x, start.y, event.clientX, event.clientY, start.seq);
       return;
     }
-    void this.lookupInRange(start.x, start.y, event.clientX, event.clientY);
+
+    const closed =
+      polygon.length >= 5 &&
+      pathLength > 70 &&
+      Math.hypot(
+        polygon[0].x - polygon[polygon.length - 1].x,
+        polygon[0].y - polygon[polygon.length - 1].y
+      ) <
+        Math.max(30, pathLength * 0.32);
+
+    if ((closed || bounds.height >= 22) && polygon.length >= 4) {
+      void this.lookupLasso(polygon, start.seq);
+      return;
+    }
+
+    void this.lookupInRange(start.x, start.y, event.clientX, event.clientY, start.seq);
   };
 
   private onLookupPointerCancel = (event: PointerEvent): void => {
@@ -1043,22 +1105,25 @@ export class InkView extends FileView {
     if (!start || event.pointerId !== start.id) return;
     this.lookupStart = null;
     this.releaseLookupCapture(event.pointerId);
-    const polygon = this.lassoPoints.slice();
+    if (start.type === "pen") this.markPenReleased();
+    // A cancelled gesture usually means the page scrolled under the pen, so the
+    // captured coordinates are no longer trustworthy: drop it instead of guessing.
     this.clearLasso(0);
-    if (!this.lookupMode) return;
-    if (start.type === "touch") return;
-
-    const bounds = this.polygonBounds(polygon);
-    if (bounds && bounds.height >= 16 && polygon.length >= 4) {
-      void this.lookupLasso(polygon);
-      return;
-    }
-
-    const distance = Math.hypot(start.lastX - start.x, start.lastY - start.y);
-    if (distance > 12) {
-      void this.lookupInRange(start.x, start.y, start.lastX, start.lastY);
-    }
   };
+
+  private markPenReleased(): void {
+    window.setTimeout(() => {
+      if (!this.lookupStart) this.pageEl.classList.remove("is-pen-active");
+    }, 700);
+  }
+
+  private polygonLength(points: Array<{ x: number; y: number }>): number {
+    let total = 0;
+    for (let i = 1; i < points.length; i++) {
+      total += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    }
+    return total;
+  }
 
   private releaseLookupCapture(pointerId: number): void {
     try {
@@ -1139,7 +1204,7 @@ export class InkView extends FileView {
     const pageRect = this.pageEl.getBoundingClientRect();
     const x = (clientX - pageRect.left) / this.zoom;
     const y = (clientY - pageRect.top) / this.zoom - target.top;
-    const word = wordInPdfItems(items, x, y, 12);
+    const word = wordInPdfItems(items, x, y, 8);
     if (!word) return null;
 
     return {
@@ -1153,7 +1218,7 @@ export class InkView extends FileView {
     };
   }
 
-  private async lookupLasso(polygon: Array<{ x: number; y: number }>): Promise<void> {
+  private async lookupLasso(polygon: Array<{ x: number; y: number }>, seq: number): Promise<void> {
     if (this.isPdf) {
       const pageRect = this.pageEl.getBoundingClientRect();
       const bounds = this.polygonBounds(polygon);
@@ -1172,6 +1237,7 @@ export class InkView extends FileView {
       }
 
       const items = await this.pdfTextFor(target);
+      if (seq !== this.lookupSeq) return;
       if (items.length === 0) {
         new Notice("这一页没有文本层（可能是扫描版），请用「查词」粘贴文字。", 5000);
         return;
@@ -1200,22 +1266,17 @@ export class InkView extends FileView {
     this.showLookupHit(result.text, result.rect, { translateOnly: true, mark: false });
   }
 
-  private async lookupAtPoint(clientX: number, clientY: number): Promise<void> {
+  private async lookupAtPoint(clientX: number, clientY: number, seq: number): Promise<void> {
     if (this.isPdf) {
       const hit = await this.hitPdf(clientX, clientY);
-      if (!hit) {
-        noticeEmptySelection();
-        return;
-      }
+      if (seq !== this.lookupSeq) return;
+      if (!hit) return;
       this.showLookupHit(hit.text, hit.rect);
       return;
     }
 
     const hit = wordAtPoint(this.bgEl, clientX, clientY);
-    if (!hit) {
-      noticeEmptySelection();
-      return;
-    }
+    if (!hit) return;
     this.showLookupHit(hit.text, hit.rect);
   }
 
@@ -1223,10 +1284,12 @@ export class InkView extends FileView {
     x1: number,
     y1: number,
     x2: number,
-    y2: number
+    y2: number,
+    seq: number
   ): Promise<void> {
     if (this.isPdf) {
       const hit = await this.hitPdf(x1, y1, x2, y2);
+      if (seq !== this.lookupSeq) return;
       if (!hit) {
         noticeEmptySelection();
         return;
@@ -1240,7 +1303,7 @@ export class InkView extends FileView {
       this.showLookupHit(hit.text, hit.rect);
       return;
     }
-    void this.lookupAtPoint(x1, y1);
+    void this.lookupAtPoint(x1, y1, seq);
   }
 
   private showLookupHit(
@@ -1344,7 +1407,7 @@ export class InkView extends FileView {
       }
     }
 
-    const word = wordInPdfItems(items, localX, innerY);
+    const word = wordInPdfItems(items, localX, innerY, 6);
     if (!word) return null;
     return {
       text: word.text,

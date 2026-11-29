@@ -157,7 +157,13 @@ function caretNear(
   return null;
 }
 
-function hitFromCaret(root: HTMLElement, caret: { node: Node; offset: number } | null): TextHit | null {
+function hitFromCaret(
+  root: HTMLElement,
+  caret: { node: Node; offset: number } | null,
+  x: number,
+  y: number,
+  tolerance: number
+): TextHit | null {
   if (!caret || caret.node.nodeType !== Node.TEXT_NODE) return null;
   if (!root.contains(caret.node)) return null;
 
@@ -171,13 +177,24 @@ function hitFromCaret(root: HTMLElement, caret: { node: Node; offset: number } |
   const text = node.data.slice(span.start, span.end).trim();
   if (!text) return null;
 
-  return { text, rect: range.getBoundingClientRect() };
+  const rect = range.getBoundingClientRect();
+  // A tap in a margin or line gap must not snap to the nearest word.
+  if (
+    x < rect.left - tolerance ||
+    x > rect.right + tolerance ||
+    y < rect.top - tolerance ||
+    y > rect.bottom + tolerance
+  ) {
+    return null;
+  }
+
+  return { text, rect };
 }
 
 /** The word under a client-space point inside `root`. */
 export function wordAtPoint(root: HTMLElement, x: number, y: number): TextHit | null {
   try {
-    return hitFromCaret(root, caretNear(root, x, y));
+    return hitFromCaret(root, caretNear(root, x, y), x, y, 3);
   } catch {
     return null;
   }
@@ -186,9 +203,29 @@ export function wordAtPoint(root: HTMLElement, x: number, y: number): TextHit | 
 /** Same as wordAtPoint but without the search radius; used by the lasso sampler. */
 export function wordAtExactPoint(root: HTMLElement, x: number, y: number): TextHit | null {
   try {
-    return hitFromCaret(root, caretAt(x, y));
+    return hitFromCaret(root, caretAt(x, y), x, y, 8);
   } catch {
     return null;
+  }
+}
+
+/** True when the point is close to the caret's own line box. */
+function nearCaret(
+  caret: { node: Node; offset: number },
+  x: number,
+  y: number,
+  radius: number
+): boolean {
+  try {
+    const range = document.createRange();
+    range.setStart(caret.node, caret.offset);
+    range.collapse(true);
+    const rect = range.getBoundingClientRect();
+    const dx = x < rect.left ? rect.left - x : x > rect.right ? x - rect.right : 0;
+    const dy = y < rect.top ? rect.top - y : y > rect.bottom ? y - rect.bottom : 0;
+    return Math.hypot(dx, dy) <= radius;
+  } catch {
+    return false;
   }
 }
 
@@ -218,6 +255,7 @@ function textBetweenPointsUnsafe(
   const b = caretNear(root, x2, y2, 30);
   if (!a || !b) return null;
   if (a.node.nodeType !== Node.TEXT_NODE || b.node.nodeType !== Node.TEXT_NODE) return null;
+  if (!nearCaret(a, x1, y1, 34) || !nearCaret(b, x2, y2, 34)) return null;
 
   const first = document.createRange();
   first.setStart(a.node, a.offset);
@@ -301,6 +339,11 @@ export function collectWordsInPolygon(
       if (!pointInPolygon(x, y, polygon)) continue;
       const item = hit(x, y);
       if (!item || !item.rect) continue;
+      // Only take words whose centre is inside the loop, so a circle that
+      // grazes the neighbouring word does not drag it in.
+      const cx = (item.rect.left + item.rect.right) / 2;
+      const cy = (item.rect.top + item.rect.bottom) / 2;
+      if (!pointInPolygon(cx, cy, polygon)) continue;
       const key = `${item.text}|${Math.round(item.rect.left)}|${Math.round(item.rect.top)}`;
       if (seen.has(key)) continue;
       seen.add(key);
