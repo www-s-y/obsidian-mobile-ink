@@ -61,6 +61,10 @@ export class InkEngine {
     this.resizeLive();
     this.updateLiveOffset();
     this.liveReset = true;
+    this.options.tiles.sync(
+      this.options.scrollEl.scrollTop / this.zoom,
+      this.options.scrollEl.clientHeight / this.zoom
+    );
     this.scheduleLive();
   }
 

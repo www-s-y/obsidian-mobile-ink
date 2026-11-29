@@ -215,7 +215,7 @@ export class InkView extends FileView {
   }
 
   private async renderMarkdown(file: TFile, token: number): Promise<void> {
-    this.bgEl.addClass("markdown-preview-view", "markdown-rendered");
+    this.bgEl.addClass("markdown-reading-view", "markdown-preview-view", "markdown-rendered");
     const markdown = await this.app.vault.cachedRead(file);
     await MarkdownRenderer.render(this.app, markdown, this.bgEl, file.path, this);
     if (token !== this.loadToken) return;
@@ -340,7 +340,7 @@ export class InkView extends FileView {
   private async renderPdfPage(item: PdfPage): Promise<void> {
     if (item.rendered || item.rendering) return;
     item.rendering = true;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2) * Math.min(this.zoom, 2);
+    const dpr = Math.min((window.devicePixelRatio || 1) * Math.min(this.zoom, 2), 2.5);
     const viewport = item.page.getViewport({ scale: item.baseScale * dpr });
     item.canvas.width = Math.max(1, Math.round(viewport.width));
     item.canvas.height = Math.max(1, Math.round(viewport.height));
