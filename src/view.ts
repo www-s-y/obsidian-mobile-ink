@@ -122,6 +122,7 @@ export class InkView extends FileView {
     });
     this.registerDomEvent(window, "resize", () => {
       if (this.isPdf) this.queuePdfSync();
+      window.requestAnimationFrame(() => this.updateScrollPadding());
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         resizeTimer = null;
@@ -207,6 +208,12 @@ export class InkView extends FileView {
     this.buildToolbar();
     this.updateToolbar();
     window.requestAnimationFrame(() => this.engine?.refreshSize());
+
+    if (!this.plugin.settings.hasShownHint) {
+      this.plugin.settings.hasShownHint = true;
+      void this.plugin.saveSettings();
+      new Notice("用 Apple Pencil 写字，手指上下滚动。底部按钮已标注功能；点「退出」回到原生视图。", 7000);
+    }
 
     if (this.orphans > 0) {
       new Notice(`有 ${this.orphans} 处笔迹未找到原锚点，可能停留在旧位置。`);
@@ -685,21 +692,28 @@ export class InkView extends FileView {
     const toolsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-tools" });
     const toolGroup = toolsRow.createDiv({ cls: "mia-group" });
 
-    const addTool = (tool: Tool, icon: string, label: string) => {
-      const btn = this.iconButton(toolGroup, icon, label, () => {
-        this.toolState.tool = tool;
-        if (tool !== "highlighter" && this.toolState.width > 24) this.toolState.width = 24;
-        this.updateToolbar();
-        this.engine?.scheduleLive();
-      });
+    const addTool = (tool: Tool, icon: string, label: string, short: string) => {
+      const btn = this.iconButton(
+        toolGroup,
+        icon,
+        label,
+        () => {
+          this.toolState.tool = tool;
+          if (tool !== "highlighter" && this.toolState.width > 24) this.toolState.width = 24;
+          this.updateToolbar();
+          this.engine?.scheduleLive();
+        },
+        short
+      );
       btn.dataset.tool = tool;
     };
 
-    addTool("pen", "pencil", "画笔");
-    addTool("highlighter", "highlighter", "荧光笔");
-    addTool("eraser", "eraser", "橡皮（整笔擦除）");
+    addTool("pen", "pencil", "画笔", "画笔");
+    addTool("highlighter", "highlighter", "荧光笔", "荧光笔");
+    addTool("eraser", "eraser", "橡皮（整笔擦除）", "橡皮");
 
     const colorGroup = toolsRow.createDiv({ cls: "mia-group mia-colors" });
+    colorGroup.createSpan({ cls: "mia-group-label", text: "颜色" });
     for (const color of COLORS) {
       const btn = colorGroup.createEl("button", {
         cls: "mia-color",
@@ -721,6 +735,7 @@ export class InkView extends FileView {
     }
 
     const widthGroup = toolsRow.createDiv({ cls: "mia-group mia-width" });
+    widthGroup.createSpan({ cls: "mia-group-label", text: "粗细" });
     const range = widthGroup.createEl("input", {
       attr: { type: "range", min: "1", max: "48", step: "0.5", "aria-label": "笔宽" }
     });
@@ -743,34 +758,44 @@ export class InkView extends FileView {
     this.iconButton(actionsRow, "undo-2", "撤销", () => {
       this.engine?.undo();
       this.updateToolbar();
-    });
+    }, "撤销");
     this.iconButton(actionsRow, "redo-2", "重做", () => {
       this.engine?.redo();
       this.updateToolbar();
-    });
+    }, "重做");
     this.iconButton(actionsRow, "trash-2", "清空全部标注", () => {
       this.engine?.clear();
       this.updateToolbar();
-    });
+    }, "清空全部");
 
     const zoomGroup = actionsRow.createDiv({ cls: "mia-group" });
-    this.iconButton(zoomGroup, "zoom-out", "缩小", () => this.applyZoom(this.zoom - 0.2));
+    this.iconButton(zoomGroup, "zoom-out", "缩小", () => this.applyZoom(this.zoom - 0.2), "缩小");
     this.zoomLabel = zoomGroup.createSpan({ cls: "mia-zoom-label" });
-    this.iconButton(zoomGroup, "zoom-in", "放大", () => this.applyZoom(this.zoom + 0.2));
+    this.iconButton(zoomGroup, "zoom-in", "放大", () => this.applyZoom(this.zoom + 0.2), "放大");
 
     if (this.isPdf) {
       const pageGroup = actionsRow.createDiv({ cls: "mia-group" });
-      this.iconButton(pageGroup, "chevron-left", "上一页", () => this.goToPage(-1));
+      this.iconButton(pageGroup, "chevron-left", "上一页", () => this.goToPage(-1), "上一页");
       this.pageLabel = pageGroup.createSpan({ cls: "mia-page-label" });
-      this.iconButton(pageGroup, "chevron-right", "下一页", () => this.goToPage(1));
+      this.iconButton(pageGroup, "chevron-right", "下一页", () => this.goToPage(1), "下一页");
     }
 
     const tail = actionsRow.createDiv({ cls: "mia-group mia-tail" });
     this.iconButton(tail, "refresh-cw", "重新加载（笔记改动后按锚点重排）", () => {
       const file = this.currentFile ?? this.file;
       if (file) void this.onLoadFile(file);
-    });
-    this.iconButton(tail, "x", "退出手写标注", () => this.exitView());
+    }, "刷新");
+    this.iconButton(tail, "x", "退出手写标注", () => this.exitView(), "退出");
+
+    window.requestAnimationFrame(() => this.updateScrollPadding());
+  }
+
+  private updateScrollPadding(): void {
+    if (!this.scrollEl || !this.toolbarEl) return;
+    const height = this.toolbarEl.getBoundingClientRect().height;
+    if (height > 0) {
+      this.scrollEl.style.paddingBottom = `${Math.ceil(height + 32)}px`;
+    }
   }
 
   private widthRange: HTMLInputElement | null = null;
@@ -782,13 +807,27 @@ export class InkView extends FileView {
     parent: HTMLElement,
     icon: string,
     label: string,
-    onClick: () => void
+    onClick: () => void,
+    shortLabel: string = label
   ): HTMLButtonElement {
     const btn = parent.createEl("button", {
       cls: "mia-btn",
       attr: { type: "button", "aria-label": label, title: label }
     });
-    setIcon(btn, icon);
+    const iconEl = btn.createSpan({ cls: "mia-btn-icon" });
+    let iconRendered = false;
+    if (typeof setIcon === "function") {
+      try {
+        setIcon(iconEl, icon);
+        iconRendered = Boolean(iconEl.querySelector("svg"));
+      } catch (error) {
+        console.error("[mobile-ink] failed to render icon", icon, error);
+      }
+    }
+    if (!iconRendered) {
+      iconEl.setText(shortLabel.slice(0, 1));
+    }
+    btn.createSpan({ cls: "mia-btn-label", text: shortLabel });
     btn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();

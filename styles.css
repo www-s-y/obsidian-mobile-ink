@@ -23,7 +23,7 @@
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   touch-action: pan-y;
-  padding: 12px 0 150px;
+  padding: 12px 0 200px;
   outline: none;
 }
 
@@ -170,12 +170,14 @@
 }
 
 .mia-btn {
-  width: 40px;
-  height: 38px;
+  width: 52px;
+  height: 50px;
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 0;
+  gap: 1px;
+  padding: 4px 2px;
   border: none;
   border-radius: 10px;
   background: transparent;
@@ -194,9 +196,35 @@
   color: var(--text-on-accent);
 }
 
+.mia-btn-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  font-size: 14px;
+  line-height: 1;
+}
+
 .mia-btn svg {
   width: 20px;
   height: 20px;
+}
+
+.mia-btn-label {
+  font-size: 10px;
+  line-height: 1;
+  color: inherit;
+  white-space: nowrap;
+}
+
+.mia-group-label {
+  align-self: center;
+  padding: 0 2px;
+  font-size: 10px;
+  color: var(--text-faint);
+  white-space: nowrap;
 }
 
 .mia-colors {
@@ -237,6 +265,10 @@
 
 .mia-zoom-label,
 .mia-page-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 50px;
   min-width: 48px;
   font-size: 12px;
   color: var(--text-muted);
@@ -254,8 +286,12 @@
   }
 
   .mia-btn {
-    width: 36px;
-    height: 36px;
+    width: 48px;
+    height: 48px;
+  }
+
+  .mia-btn-label {
+    font-size: 9px;
   }
 
   .mia-color {
@@ -278,13 +314,24 @@ body.is-mobile .mia-toolbar {
 }
 
 body.is-mobile .mia-btn {
-  width: 42px;
-  height: 42px;
+  width: 54px;
+  height: 52px;
+}
+
+body.is-mobile .mia-btn-icon {
+  width: 22px;
+  height: 22px;
+  flex-basis: 22px;
 }
 
 body.is-mobile .mia-btn svg {
   width: 22px;
   height: 22px;
+}
+
+body.is-mobile .mia-zoom-label,
+body.is-mobile .mia-page-label {
+  height: 52px;
 }
 
 body.is-mobile .mia-color {

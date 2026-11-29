@@ -7,6 +7,7 @@ export type MobileInkSettings = {
   highlighterWidth: number;
   eraserRadius: number;
   storageFolder: string;
+  hasShownHint: boolean;
 };
 
 export const DEFAULT_SETTINGS: MobileInkSettings = {
@@ -14,7 +15,8 @@ export const DEFAULT_SETTINGS: MobileInkSettings = {
   defaultPenWidth: 2.5,
   highlighterWidth: 16,
   eraserRadius: 18,
-  storageFolder: "Ink Annotations"
+  storageFolder: "Ink Annotations",
+  hasShownHint: false
 };
 
 export class MobileInkSettingTab extends PluginSettingTab {
