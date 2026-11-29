@@ -964,7 +964,6 @@ export class InkView extends FileView {
     };
 
     if (event.pointerType !== "touch") {
-      event.preventDefault();
       try {
         this.pageEl.setPointerCapture(event.pointerId);
       } catch {
