@@ -147,7 +147,7 @@ export function renderLookupResult(
 
   if (result.kind === "sentence") {
     if (result.translation) {
-      renderTranslationCard(container, result.translation, result.directionLabel);
+      renderTranslationCard(container, result.translation, result.directionLabel, result.query);
     } else {
       container.createDiv({
         cls: "mia-lookup-error",
@@ -224,7 +224,8 @@ export function renderLookupResult(
 export function renderTranslationCard(
   container: HTMLElement,
   translated: string,
-  label: string
+  label: string,
+  source?: string
 ): void {
   container.empty();
   const card = container.createDiv({ cls: "mia-translation-card" });
@@ -232,6 +233,10 @@ export function renderTranslationCard(
   head.createSpan({ cls: "mia-translation-dir", text: label });
   const copy = head.createEl("button", { cls: "mia-copy-btn", text: "复制" });
   copy.addEventListener("click", () => void copyText(translated, copy));
+
+  if (source && source.trim() && source.trim() !== translated.trim()) {
+    card.createDiv({ cls: "mia-translation-source", text: source.trim() });
+  }
   card.createDiv({ cls: "mia-translation", text: translated });
 }
 

@@ -12,6 +12,8 @@ export type PopupAnchor = {
 type PopupOptions = {
   text: string;
   anchor: PopupAnchor;
+  /** skip the dictionary and translate the whole selection */
+  translateOnly?: boolean;
   onDetail: (text: string) => void;
   onClose?: () => void;
 };
@@ -131,7 +133,7 @@ export function showLookupPopup(options: PopupOptions): void {
     place();
   };
 
-  if (isDictionaryCandidate(query)) {
+  if (!options.translateOnly && isDictionaryCandidate(query)) {
     void lookupWordStreaming(query, paint).catch((error) => {
       if (!el.isConnected) return;
       body.empty();

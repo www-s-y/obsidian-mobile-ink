@@ -16,6 +16,7 @@ type SegmenterLike = { segment: (input: string) => Iterable<Segment> };
 
 let segmenter: SegmenterLike | null = null;
 let segmenterReady = false;
+const segmentCache = new Map<string, Segment[]>();
 
 function getSegmenter(): SegmenterLike | null {
   if (segmenterReady) return segmenter;
@@ -31,6 +32,22 @@ function getSegmenter(): SegmenterLike | null {
     segmenter = null;
   }
   return segmenter;
+}
+
+/** Word segmentation is cached per text node; the lasso sampler reuses the same nodes. */
+function segmentsFor(text: string): Segment[] {
+  const cached = segmentCache.get(text);
+  if (cached) return cached;
+
+  const seg = getSegmenter();
+  const parts: Segment[] = [];
+  if (seg) {
+    for (const part of seg.segment(text)) parts.push(part);
+  }
+
+  if (segmentCache.size >= 12) segmentCache.clear();
+  segmentCache.set(text, parts);
+  return parts;
 }
 
 function trimEdges(text: string, start: number, end: number): { start: number; end: number } | null {
@@ -67,10 +84,10 @@ export function expandWordInText(text: string, offset: number): { start: number;
     else return null;
   }
 
-  const seg = getSegmenter();
-  if (seg) {
+  const parts = segmentsFor(text);
+  if (parts.length > 0) {
     let found: { start: number; end: number } | null = null;
-    for (const part of seg.segment(text)) {
+    for (const part of parts) {
       const start = part.index;
       const end = start + part.segment.length;
       if (at < start) break;
@@ -140,24 +157,36 @@ function caretNear(
   return null;
 }
 
+function hitFromCaret(root: HTMLElement, caret: { node: Node; offset: number } | null): TextHit | null {
+  if (!caret || caret.node.nodeType !== Node.TEXT_NODE) return null;
+  if (!root.contains(caret.node)) return null;
+
+  const node = caret.node as Text;
+  const span = expandWordInText(node.data, caret.offset);
+  if (!span) return null;
+
+  const range = document.createRange();
+  range.setStart(node, span.start);
+  range.setEnd(node, span.end);
+  const text = node.data.slice(span.start, span.end).trim();
+  if (!text) return null;
+
+  return { text, rect: range.getBoundingClientRect() };
+}
+
 /** The word under a client-space point inside `root`. */
 export function wordAtPoint(root: HTMLElement, x: number, y: number): TextHit | null {
   try {
-    const caret = caretNear(root, x, y);
-    if (!caret || caret.node.nodeType !== Node.TEXT_NODE) return null;
+    return hitFromCaret(root, caretNear(root, x, y));
+  } catch {
+    return null;
+  }
+}
 
-    const node = caret.node as Text;
-    const span = expandWordInText(node.data, caret.offset);
-    if (!span) return null;
-
-    const range = document.createRange();
-    range.setStart(node, span.start);
-    range.setEnd(node, span.end);
-    const raw = node.data.slice(span.start, span.end);
-    const text = raw.trim();
-    if (!text) return null;
-
-    return { text, rect: range.getBoundingClientRect() };
+/** Same as wordAtPoint but without the search radius; used by the lasso sampler. */
+export function wordAtExactPoint(root: HTMLElement, x: number, y: number): TextHit | null {
+  try {
+    return hitFromCaret(root, caretAt(x, y));
   } catch {
     return null;
   }
@@ -221,6 +250,106 @@ export function normalizePhrase(text: string): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (clean.length <= MAX_PHRASE) return clean;
   return clean.slice(0, MAX_PHRASE);
+}
+
+export type Pt = { x: number; y: number };
+
+function pointInPolygon(x: number, y: number, polygon: Pt[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    const xj = polygon[j].x;
+    const yj = polygon[j].y;
+    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-6) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Sample the words inside a lasso polygon and rebuild them in reading order.
+ * `hit` receives client-space coordinates and must return a word plus its rect.
+ */
+export function collectWordsInPolygon(
+  hit: (x: number, y: number) => TextHit | null,
+  polygon: Pt[],
+  maxSamples = 650
+): TextHit | null {
+  if (polygon.length < 4) return null;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const point of polygon) {
+    minX = Math.min(minX, point.x);
+    minY = Math.min(minY, point.y);
+    maxX = Math.max(maxX, point.x);
+    maxY = Math.max(maxY, point.y);
+  }
+  if (!Number.isFinite(minX) || maxX - minX < 8 || maxY - minY < 8) return null;
+
+  const area = (maxX - minX) * (maxY - minY);
+  const step = Math.max(7, Math.ceil(Math.sqrt(area / maxSamples)));
+
+  const seen = new Set<string>();
+  const found: Array<{ text: string; rect: DOMRect }> = [];
+
+  for (let y = minY + step / 2; y <= maxY; y += step) {
+    for (let x = minX + step / 2; x <= maxX; x += step) {
+      if (!pointInPolygon(x, y, polygon)) continue;
+      const item = hit(x, y);
+      if (!item || !item.rect) continue;
+      const key = `${item.text}|${Math.round(item.rect.left)}|${Math.round(item.rect.top)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push({ text: item.text, rect: item.rect });
+    }
+  }
+
+  if (found.length === 0) return null;
+
+  found.sort((a, b) => {
+    const lineA = Math.round(a.rect.top / 6);
+    const lineB = Math.round(b.rect.top / 6);
+    if (lineA !== lineB) return lineA - lineB;
+    return a.rect.left - b.rect.left;
+  });
+
+  let text = "";
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+
+  for (const item of found) {
+    if (!text) {
+      text = item.text;
+    } else {
+      const prev = text[text.length - 1];
+      const next = item.text[0];
+      const needsSpace = /[0-9A-Za-z]$/.test(prev) && /^[0-9A-Za-z]/.test(next);
+      text += needsSpace ? ` ${item.text}` : item.text;
+    }
+
+    left = Math.min(left, item.rect.left);
+    top = Math.min(top, item.rect.top);
+    right = Math.max(right, item.rect.right);
+    bottom = Math.max(bottom, item.rect.bottom);
+
+    if (text.length >= MAX_PHRASE) break;
+  }
+
+  text = text.replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  if (text.length > MAX_PHRASE) {
+    const cut = text.slice(0, MAX_PHRASE);
+    const breakAt = Math.max(cut.lastIndexOf(" "), cut.lastIndexOf("，"), cut.lastIndexOf("。"));
+    text = (breakAt > MAX_PHRASE - 50 ? cut.slice(0, breakAt) : cut).trim();
+  }
+
+  return { text, rect: new DOMRect(left, top, Math.max(1, right - left), Math.max(1, bottom - top)) };
 }
 
 export const __test = { LATIN, CJK, MAX_PHRASE };

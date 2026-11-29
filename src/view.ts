@@ -14,7 +14,13 @@ import { anchorForPoint, buildBlocks, resolveAnchor } from "./md/anchor";
 import { LookupModal } from "./lookup/modal";
 import { closeLookupPopup, noticeEmptySelection, showLookupPopup } from "./lookup/popup";
 import { buildPdfTextItems, PdfTextItem, textInPdfBox, wordInPdfItems } from "./lookup/pdftext";
-import { normalizePhrase, textBetweenPoints, wordAtPoint } from "./lookup/word";
+import {
+  collectWordsInPolygon,
+  normalizePhrase,
+  textBetweenPoints,
+  wordAtExactPoint,
+  wordAtPoint
+} from "./lookup/word";
 import { deserializeStrokes, serializeStrokes } from "./storage";
 import { InkFile, MdBlock, PageMetrics, Stroke, Tool, ToolState } from "./types";
 import { clamp, nextFrame, waitForImages } from "./util";
@@ -67,6 +73,9 @@ export class InkView extends FileView {
     type: string;
     scrollTop: number;
   } | null = null;
+  private lassoEl: SVGSVGElement | null = null;
+  private lassoLine: SVGPolylineElement | null = null;
+  private lassoPoints: Array<{ x: number; y: number }> = [];
 
   private tiles: TileLayer | null = null;
   private engine: InkEngine | null = null;
@@ -186,6 +195,7 @@ export class InkView extends FileView {
     this.lookupMode = false;
     this.lookupBadge = null;
     this.lookupStart = null;
+    this.clearLasso(0);
     this.lastSelection = "";
     closeLookupPopup();
     window.getSelection()?.removeAllRanges();
@@ -268,6 +278,7 @@ export class InkView extends FileView {
     this.lookupMode = false;
     this.lookupBadge = null;
     this.lookupStart = null;
+    this.clearLasso(0);
     this.lastSelection = "";
     closeLookupPopup();
     window.getSelection()?.removeAllRanges();
@@ -281,6 +292,7 @@ export class InkView extends FileView {
     this.lookupBadge?.remove();
     this.lookupBadge = null;
     this.lookupStart = null;
+    this.clearLasso(0);
     closeLookupPopup();
     window.getSelection()?.removeAllRanges();
     void this.saveNow();
@@ -834,7 +846,7 @@ export class InkView extends FileView {
       const lookupBtn = this.iconButton(
         lookupGroup,
         "text-select",
-        "选词：用笔点单词直接查，划一段查整句",
+        "选词：点单词直接查，圈住一段查整段",
         () => this.toggleLookupMode(),
         "选词"
       );
@@ -918,6 +930,7 @@ export class InkView extends FileView {
 
     if (!enabled) {
       this.clearLookupMark();
+      this.clearLasso(0);
       closeLookupPopup();
       window.getSelection()?.removeAllRanges();
     }
@@ -926,7 +939,7 @@ export class InkView extends FileView {
     this.updateToolbar();
 
     if (enabled) {
-      new Notice("选词模式：用笔点一个词直接查，按住划一段查整句。再点「完成」回到书写。", 5000);
+      new Notice("选词模式：点单词直接查；用笔圈住一段文字，松手翻译整段。再点「完成」回到书写。", 5000);
     }
   }
 
@@ -936,7 +949,7 @@ export class InkView extends FileView {
     if (this.lookupMode) {
       this.lookupBadge = this.rootEl.createDiv({
         cls: "mia-select-badge",
-        text: "选词中 · 点单词直接查，划线查整句"
+        text: "选词中 · 点单词直接查，圈住一段直接翻译"
       });
     }
   }
@@ -962,6 +975,7 @@ export class InkView extends FileView {
       type: event.pointerType,
       scrollTop: this.scrollEl.scrollTop
     };
+    this.clearLasso(0);
 
     if (event.pointerType !== "touch") {
       try {
@@ -973,10 +987,19 @@ export class InkView extends FileView {
   };
 
   private onLookupPointerMove = (event: PointerEvent): void => {
-    if (!this.lookupStart || event.pointerId !== this.lookupStart.id) return;
-    this.lookupStart.lastX = event.clientX;
-    this.lookupStart.lastY = event.clientY;
-    if (event.pointerType !== "touch") event.preventDefault();
+    const start = this.lookupStart;
+    if (!start || event.pointerId !== start.id) return;
+    start.lastX = event.clientX;
+    start.lastY = event.clientY;
+    if (event.pointerType === "touch") return;
+    event.preventDefault();
+
+    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) return;
+    this.ensureLasso();
+    if (this.lassoPoints.length === 0) {
+      this.addLassoPoint(start.x, start.y);
+    }
+    this.addLassoPoint(event.clientX, event.clientY);
   };
 
   private onLookupPointerUp = (event: PointerEvent): void => {
@@ -984,12 +1007,19 @@ export class InkView extends FileView {
     if (!start || event.pointerId !== start.id) return;
     this.lookupStart = null;
     this.releaseLookupCapture(event.pointerId);
-    if (!this.lookupMode) return;
+    if (!this.lookupMode) {
+      this.clearLasso(0);
+      return;
+    }
 
     if (start.type === "touch" && Math.abs(this.scrollEl.scrollTop - start.scrollTop) > 2) {
       // the finger scrolled the page, so this was not a selection
+      this.clearLasso(0);
       return;
     }
+
+    const polygon = this.lassoPoints.slice();
+    this.clearLasso(700);
 
     const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
     const quick = Date.now() - start.time < 260;
@@ -997,9 +1027,15 @@ export class InkView extends FileView {
 
     if (distance <= 12 || (quick && distance <= 26)) {
       void this.lookupAtPoint(event.clientX, event.clientY);
-    } else {
-      void this.lookupInRange(start.x, start.y, event.clientX, event.clientY);
+      return;
     }
+
+    const bounds = this.polygonBounds(polygon);
+    if (bounds && bounds.height >= 16 && polygon.length >= 4) {
+      void this.lookupLasso(polygon);
+      return;
+    }
+    void this.lookupInRange(start.x, start.y, event.clientX, event.clientY);
   };
 
   private onLookupPointerCancel = (event: PointerEvent): void => {
@@ -1007,10 +1043,19 @@ export class InkView extends FileView {
     if (!start || event.pointerId !== start.id) return;
     this.lookupStart = null;
     this.releaseLookupCapture(event.pointerId);
+    const polygon = this.lassoPoints.slice();
+    this.clearLasso(0);
     if (!this.lookupMode) return;
+    if (start.type === "touch") return;
+
+    const bounds = this.polygonBounds(polygon);
+    if (bounds && bounds.height >= 16 && polygon.length >= 4) {
+      void this.lookupLasso(polygon);
+      return;
+    }
 
     const distance = Math.hypot(start.lastX - start.x, start.lastY - start.y);
-    if (start.type !== "touch" && distance > 12) {
+    if (distance > 12) {
       void this.lookupInRange(start.x, start.y, start.lastX, start.lastY);
     }
   };
@@ -1023,6 +1068,136 @@ export class InkView extends FileView {
     } catch {
       /* ignore */
     }
+  }
+
+  private polygonBounds(
+    points: Array<{ x: number; y: number }>
+  ): { left: number; top: number; width: number; height: number } | null {
+    if (points.length === 0) return null;
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+    for (const point of points) {
+      left = Math.min(left, point.x);
+      top = Math.min(top, point.y);
+      right = Math.max(right, point.x);
+      bottom = Math.max(bottom, point.y);
+    }
+    return { left, top, width: right - left, height: bottom - top };
+  }
+
+  private ensureLasso(): void {
+    if (this.lassoEl || !this.pageEl) return;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg") as SVGSVGElement;
+    svg.classList.add("mia-lasso");
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline") as SVGPolylineElement;
+    line.setAttribute("points", "");
+    svg.appendChild(line);
+    this.pageEl.appendChild(svg);
+    this.lassoEl = svg;
+    this.lassoLine = line;
+    this.lassoPoints = [];
+  }
+
+  private addLassoPoint(clientX: number, clientY: number): void {
+    if (!this.lassoLine) return;
+    const last = this.lassoPoints[this.lassoPoints.length - 1];
+    if (last && Math.hypot(clientX - last.x, clientY - last.y) < 2) return;
+    this.lassoPoints.push({ x: clientX, y: clientY });
+
+    const rect = this.pageEl.getBoundingClientRect();
+    const points: string[] = [];
+    for (const point of this.lassoPoints) {
+      const x = (point.x - rect.left) / this.zoom;
+      const y = (point.y - rect.top) / this.zoom;
+      points.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    this.lassoLine.setAttribute("points", points.join(" "));
+  }
+
+  private clearLasso(delay: number): void {
+    const el = this.lassoEl;
+    this.lassoEl = null;
+    this.lassoLine = null;
+    this.lassoPoints = [];
+    if (!el) return;
+    if (delay > 0) {
+      el.classList.add("is-fading");
+      window.setTimeout(() => el.remove(), delay);
+    } else {
+      el.remove();
+    }
+  }
+
+  private pdfWordAtClient(
+    target: PdfPage,
+    items: PdfTextItem[],
+    clientX: number,
+    clientY: number
+  ): { text: string; rect: DOMRect } | null {
+    const pageRect = this.pageEl.getBoundingClientRect();
+    const x = (clientX - pageRect.left) / this.zoom;
+    const y = (clientY - pageRect.top) / this.zoom - target.top;
+    const word = wordInPdfItems(items, x, y, 12);
+    if (!word) return null;
+
+    return {
+      text: word.text,
+      rect: new DOMRect(
+        pageRect.left + word.x * this.zoom,
+        pageRect.top + (target.top + word.y) * this.zoom,
+        word.width * this.zoom,
+        word.height * this.zoom
+      )
+    };
+  }
+
+  private async lookupLasso(polygon: Array<{ x: number; y: number }>): Promise<void> {
+    if (this.isPdf) {
+      const pageRect = this.pageEl.getBoundingClientRect();
+      const bounds = this.polygonBounds(polygon);
+      if (!bounds) {
+        noticeEmptySelection();
+        return;
+      }
+
+      const centerY = (bounds.top + bounds.height / 2 - pageRect.top) / this.zoom;
+      const target = this.pdfPages.find(
+        (item) => centerY >= item.top && centerY <= item.top + item.height
+      );
+      if (!target) {
+        noticeEmptySelection();
+        return;
+      }
+
+      const items = await this.pdfTextFor(target);
+      if (items.length === 0) {
+        new Notice("这一页没有文本层（可能是扫描版），请用「查词」粘贴文字。", 5000);
+        return;
+      }
+
+      const result = collectWordsInPolygon(
+        (x, y) => this.pdfWordAtClient(target, items, x, y),
+        polygon
+      );
+      if (!result) {
+        noticeEmptySelection();
+        return;
+      }
+      this.showLookupHit(result.text, result.rect, { translateOnly: true, mark: false });
+      return;
+    }
+
+    const result = collectWordsInPolygon(
+      (x, y) => wordAtExactPoint(this.bgEl, x, y),
+      polygon
+    );
+    if (!result) {
+      noticeEmptySelection();
+      return;
+    }
+    this.showLookupHit(result.text, result.rect, { translateOnly: true, mark: false });
   }
 
   private async lookupAtPoint(clientX: number, clientY: number): Promise<void> {
@@ -1068,14 +1243,18 @@ export class InkView extends FileView {
     void this.lookupAtPoint(x1, y1);
   }
 
-  private showLookupHit(text: string, rect: DOMRect | null): void {
+  private showLookupHit(
+    text: string,
+    rect: DOMRect | null,
+    options: { translateOnly?: boolean; mark?: boolean } = {}
+  ): void {
     const value = normalizePhrase(text);
     if (!value) {
       noticeEmptySelection();
       return;
     }
 
-    if (rect && rect.width > 0) this.markLookupRect(rect);
+    if (options.mark !== false && rect && rect.width > 0) this.markLookupRect(rect);
 
     const anchor = rect
       ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
@@ -1089,6 +1268,7 @@ export class InkView extends FileView {
     showLookupPopup({
       text: value,
       anchor,
+      translateOnly: options.translateOnly,
       onDetail: (query) => new LookupModal(this.app, query).open()
     });
   }
