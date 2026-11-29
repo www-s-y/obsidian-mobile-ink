@@ -1,0 +1,205 @@
+import { Notice } from "obsidian";
+import {
+  DictEntry,
+  LookupError,
+  detectDirection,
+  isDictionaryCandidate,
+  lookupDictionary,
+  translateText
+} from "./api";
+
+export type LookupResult = {
+  query: string;
+  kind: "word" | "sentence";
+  directionLabel: string;
+  entry: DictEntry | null;
+  translation: string | null;
+  dictError: unknown;
+  translationError: unknown;
+};
+
+/** Dictionary entry plus a Chinese gloss; never throws for partial failures. */
+export async function lookupWordResult(text: string): Promise<LookupResult> {
+  const query = text.trim();
+  const [entry, translation] = await Promise.allSettled([
+    lookupDictionary(query),
+    translateText(query, "en", "zh-CN")
+  ]);
+
+  return {
+    query,
+    kind: "word",
+    directionLabel: "英 → 中",
+    entry: entry.status === "fulfilled" ? entry.value : null,
+    translation: translation.status === "fulfilled" ? translation.value : null,
+    dictError: entry.status === "rejected" ? entry.reason : null,
+    translationError: translation.status === "rejected" ? translation.reason : null
+  };
+}
+
+/** Sentence / phrase translation; errors are reported through the result. */
+export async function translateResult(text: string): Promise<LookupResult> {
+  const query = text.trim();
+  const direction = detectDirection(query);
+  try {
+    const translation = await translateText(query, direction.from, direction.to);
+    return {
+      query,
+      kind: "sentence",
+      directionLabel: direction.label,
+      entry: null,
+      translation,
+      dictError: null,
+      translationError: null
+    };
+  } catch (error) {
+    return {
+      query,
+      kind: "sentence",
+      directionLabel: direction.label,
+      entry: null,
+      translation: null,
+      dictError: null,
+      translationError: error
+    };
+  }
+}
+
+export function lookupErrorMessage(error: unknown): string {
+  if (error instanceof LookupError) {
+    switch (error.code) {
+      case "not-found":
+        return "没有找到这个词。";
+      case "quota":
+        return "今日免费翻译额度可能已用完（MyMemory 约 5000 字符/天）。明天再试，或缩短文本。";
+      case "network":
+        return "网络不可用或请求超时，请检查连接。";
+      case "empty":
+        return "没有可查询的内容。";
+      default:
+        return error.message || "服务暂时不可用。";
+    }
+  }
+  return "查询失败，请稍后再试。";
+}
+
+export function renderLookupResult(
+  container: HTMLElement,
+  result: LookupResult,
+  compact = false
+): void {
+  container.empty();
+
+  if (result.kind === "sentence") {
+    if (result.translation) {
+      renderTranslationCard(container, result.translation, result.directionLabel);
+    } else {
+      container.createDiv({
+        cls: "mia-lookup-error",
+        text: lookupErrorMessage(result.translationError)
+      });
+    }
+    return;
+  }
+
+  const { entry, translation, dictError, translationError, query } = result;
+
+  if (!entry && !translation) {
+    const primary =
+      [translationError, dictError].find(
+        (error) => error instanceof LookupError && error.code !== "not-found"
+      ) ??
+      dictError ??
+      translationError ??
+      new Error("查询失败");
+    container.createDiv({ cls: "mia-lookup-error", text: lookupErrorMessage(primary) });
+    return;
+  }
+
+  const card = container.createDiv({ cls: "mia-word" });
+  const head = card.createDiv({ cls: "mia-word-head" });
+  head.createEl("span", { cls: "mia-word-title", text: entry?.word ?? query });
+
+  if (entry?.phonetic) {
+    head.createEl("span", { cls: "mia-word-phonetic", text: entry.phonetic });
+  }
+  if (entry?.audio) {
+    const audioBtn = head.createEl("button", { cls: "mia-audio-btn", text: "发音" });
+    audioBtn.addEventListener("click", () => playAudio(entry.audio as string));
+  }
+
+  if (translation) {
+    const row = card.createDiv({ cls: "mia-word-translation" });
+    row.createSpan({ text: translation });
+    const copy = row.createEl("button", { cls: "mia-copy-btn", text: "复制" });
+    copy.addEventListener("click", () => void copyText(translation, copy));
+  }
+
+  if (!entry) {
+    const message =
+      dictError instanceof LookupError && dictError.code === "not-found"
+        ? "词典未收录这个词，下面是机器翻译。"
+        : "词典暂时不可用，下面是机器翻译。";
+    card.createDiv({ cls: "mia-word-missing", text: message });
+    return;
+  }
+
+  const meanings = compact ? entry.meanings.slice(0, 2) : entry.meanings;
+  for (const meaning of meanings) {
+    if (meaning.definitions.length === 0) continue;
+    const block = card.createDiv({ cls: "mia-meaning" });
+    if (meaning.partOfSpeech) {
+      block.createDiv({ cls: "mia-pos", text: meaning.partOfSpeech });
+    }
+    const definitions = compact ? meaning.definitions.slice(0, 2) : meaning.definitions;
+    for (const definition of definitions) {
+      const row = block.createDiv({ cls: "mia-def" });
+      row.createDiv({ cls: "mia-def-text", text: definition.definition });
+      if (definition.example && !compact) {
+        row.createDiv({ cls: "mia-def-example", text: definition.example });
+      }
+    }
+  }
+
+  if (translationError instanceof LookupError && translationError.code === "quota") {
+    card.createDiv({ cls: "mia-lookup-note", text: "中文翻译额度已用完，仅显示英文释义。" });
+  }
+}
+
+export function renderTranslationCard(
+  container: HTMLElement,
+  translated: string,
+  label: string
+): void {
+  container.empty();
+  const card = container.createDiv({ cls: "mia-translation-card" });
+  const head = card.createDiv({ cls: "mia-translation-head" });
+  head.createSpan({ cls: "mia-translation-dir", text: label });
+  const copy = head.createEl("button", { cls: "mia-copy-btn", text: "复制" });
+  copy.addEventListener("click", () => void copyText(translated, copy));
+  card.createDiv({ cls: "mia-translation", text: translated });
+}
+
+export async function copyText(text: string, button: HTMLButtonElement): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    new Notice("复制失败，请长按选择文本。");
+    return;
+  }
+  button.setText("已复制");
+  window.setTimeout(() => button.setText("复制"), 1500);
+}
+
+export function playAudio(url: string): void {
+  try {
+    const audio = new Audio(url);
+    void audio.play().catch(() => new Notice("无法播放发音。"));
+  } catch {
+    new Notice("无法播放发音。");
+  }
+}
+
+export function isWordQuery(text: string): boolean {
+  return isDictionaryCandidate(text);
+}

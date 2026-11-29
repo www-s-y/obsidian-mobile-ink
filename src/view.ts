@@ -12,6 +12,9 @@ import { InkEngine } from "./ink/engine";
 import { TileLayer } from "./ink/tiles";
 import { anchorForPoint, buildBlocks, resolveAnchor } from "./md/anchor";
 import { LookupModal } from "./lookup/modal";
+import { closeLookupPopup, noticeEmptySelection, showLookupPopup } from "./lookup/popup";
+import { buildPdfTextItems, PdfTextItem, textInPdfBox, wordInPdfItems } from "./lookup/pdftext";
+import { normalizePhrase, textBetweenPoints, wordAtPoint } from "./lookup/word";
 import { deserializeStrokes, serializeStrokes } from "./storage";
 import { InkFile, MdBlock, PageMetrics, Stroke, Tool, ToolState } from "./types";
 import { clamp, nextFrame, waitForImages } from "./util";
@@ -31,6 +34,7 @@ type PdfPage = {
   rendering: boolean;
   renderToken: number;
   task: any;
+  textItems: PdfTextItem[] | null;
 };
 
 const COLORS = ["#111111", "#f5f5f5", "#2f6fed", "#e2453c", "#e0a400", "#2e9e5b", "#8b5cf6", "#ffd54a"];
@@ -47,11 +51,13 @@ export class InkView extends FileView {
   private liveCanvas!: HTMLCanvasElement;
   private toolbarEl!: HTMLElement;
   private statusEl: HTMLElement | null = null;
-  private selectMode = false;
-  private selectBadge: HTMLElement | null = null;
-  private selectLabelEl: HTMLElement | null = null;
+  private lookupMode = false;
+  private lookupBadge: HTMLElement | null = null;
+  private lookupMarkEl: HTMLElement | null = null;
+  private lookupLabelEl: HTMLElement | null = null;
   private builtLookupEnabled = true;
   private lastSelection = "";
+  private lookupStart: { id: number; x: number; y: number; time: number; type: string } | null = null;
 
   private tiles: TileLayer | null = null;
   private engine: InkEngine | null = null;
@@ -116,13 +122,8 @@ export class InkView extends FileView {
     this.toolState.eraserRadius = this.plugin.settings.eraserRadius;
     this.toolState.highlighterWidth = this.plugin.settings.highlighterWidth;
 
-    if (!this.plugin.settings.enableLookup && this.selectMode) {
-      this.selectMode = false;
-      this.lastSelection = "";
-      this.bgEl?.removeClass("mia-select-mode");
-      this.engine?.setInputEnabled(true);
-      window.getSelection()?.removeAllRanges();
-      this.updateSelectBadge();
+    if (!this.plugin.settings.enableLookup && this.lookupMode) {
+      this.setLookupMode(false);
     }
 
     if (this.toolbarEl && this.builtLookupEnabled !== this.plugin.settings.enableLookup) {
@@ -173,9 +174,11 @@ export class InkView extends FileView {
     this.zoom = 1;
     this.saveFailed = false;
     this.renderFailed = false;
-    this.selectMode = false;
-    this.selectBadge = null;
+    this.lookupMode = false;
+    this.lookupBadge = null;
+    this.lookupStart = null;
     this.lastSelection = "";
+    closeLookupPopup();
     window.getSelection()?.removeAllRanges();
 
     this.contentEl.empty();
@@ -253,9 +256,11 @@ export class InkView extends FileView {
     this.currentFile = null;
     this.destroyEngine();
     this.disposePdf();
-    this.selectMode = false;
-    this.selectBadge = null;
+    this.lookupMode = false;
+    this.lookupBadge = null;
+    this.lookupStart = null;
     this.lastSelection = "";
+    closeLookupPopup();
     window.getSelection()?.removeAllRanges();
     this.contentEl.removeClass("mia-view");
     await super.onUnloadFile(file);
@@ -263,9 +268,11 @@ export class InkView extends FileView {
 
   onunload(): void {
     this.loadToken++;
-    this.selectMode = false;
-    this.selectBadge?.remove();
-    this.selectBadge = null;
+    this.lookupMode = false;
+    this.lookupBadge?.remove();
+    this.lookupBadge = null;
+    this.lookupStart = null;
+    closeLookupPopup();
     window.getSelection()?.removeAllRanges();
     void this.saveNow();
     this.destroyEngine();
@@ -286,6 +293,23 @@ export class InkView extends FileView {
     this.scrollEl.addEventListener("scroll", () => {
       if (this.isPdf) this.queuePdfSync();
     }, { passive: true });
+
+    this.pageEl.addEventListener("pointerdown", this.onLookupPointerDown, true);
+    this.pageEl.addEventListener("pointermove", this.onLookupPointerMove, true);
+    this.pageEl.addEventListener("pointerup", this.onLookupPointerUp, true);
+    this.pageEl.addEventListener("pointercancel", this.onLookupPointerCancel, true);
+    this.pageEl.addEventListener(
+      "click",
+      (event) => {
+        if (!this.lookupMode) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest("a")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      },
+      true
+    );
   }
 
   private measureWidth(): number {
@@ -404,7 +428,8 @@ export class InkView extends FileView {
         rendered: false,
         rendering: false,
         renderToken: 0,
-        task: null
+        task: null,
+        textItems: null
       });
 
       top += height + PAGE_GAP;
@@ -733,7 +758,7 @@ export class InkView extends FileView {
         icon,
         label,
         () => {
-          if (this.selectMode) this.toggleSelectMode();
+          if (this.lookupMode) this.setLookupMode(false);
           this.toolState.tool = tool;
           if (tool !== "highlighter" && this.toolState.width > 24) this.toolState.width = 24;
           this.updateToolbar();
@@ -760,7 +785,7 @@ export class InkView extends FileView {
       btn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (this.selectMode) this.toggleSelectMode();
+        if (this.lookupMode) this.setLookupMode(false);
         if (this.toolState.tool === "highlighter") {
           this.toolState.highlighterColor = color;
         } else {
@@ -779,7 +804,7 @@ export class InkView extends FileView {
     const valueLabel = widthGroup.createSpan({ cls: "mia-width-value" });
     range.addEventListener("input", () => {
       const value = Number(range.value);
-      if (this.selectMode) this.toggleSelectMode();
+      if (this.lookupMode) this.setLookupMode(false);
       if (this.toolState.tool === "highlighter") {
         this.toolState.highlighterWidth = value;
       } else {
@@ -793,21 +818,19 @@ export class InkView extends FileView {
     this.widthLabel = valueLabel;
 
     const actionsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-actions" });
-    this.selectLabelEl = null;
+    this.lookupLabelEl = null;
     if (this.plugin.settings.enableLookup) {
       const lookupGroup = actionsRow.createDiv({ cls: "mia-group" });
-      this.iconButton(lookupGroup, "book-open", "查词 / 翻译", () => this.openLookup(), "查词");
-      if (!this.isPdf) {
-        const selectBtn = this.iconButton(
-          lookupGroup,
-          "text-select",
-          "选择文字（用手指拖动）",
-          () => this.toggleSelectMode(),
-          "选词"
-        );
-        selectBtn.dataset.select = "1";
-        this.selectLabelEl = selectBtn.querySelector<HTMLElement>(".mia-btn-label");
-      }
+      const lookupBtn = this.iconButton(
+        lookupGroup,
+        "text-select",
+        "选词：用笔点单词直接查，划一段查整句",
+        () => this.toggleLookupMode(),
+        "选词"
+      );
+      lookupBtn.dataset.select = "1";
+      this.lookupLabelEl = lookupBtn.querySelector<HTMLElement>(".mia-btn-label");
+      this.iconButton(lookupGroup, "book-open", "查词 / 翻译（手动输入或粘贴）", () => this.openLookup(), "查词");
     }
     this.builtLookupEnabled = this.plugin.settings.enableLookup;
 
@@ -859,7 +882,7 @@ export class InkView extends FileView {
     const selection = current || this.lastSelection;
     this.lastSelection = "";
     const hint = this.isPdf
-      ? "PDF 暂不支持直接选词：可先在原生 PDF 视图复制文本，再回来点「粘贴」。"
+      ? "PDF 也可以直接用笔点词：点「选词」后点单词即可。扫描版没有文本层，请粘贴。"
       : "";
     new LookupModal(this.app, selection, hint).open();
   }
@@ -873,31 +896,249 @@ export class InkView extends FileView {
     return selection.toString().trim();
   }
 
-  private toggleSelectMode(): void {
-    if (this.isPdf) return;
-    this.selectMode = !this.selectMode;
-    this.bgEl.toggleClass("mia-select-mode", this.selectMode);
-    this.engine?.setInputEnabled(!this.selectMode);
-    if (!this.selectMode) {
-      this.lastSelection = "";
+  private toggleLookupMode(): void {
+    this.setLookupMode(!this.lookupMode);
+  }
+
+  private setLookupMode(enabled: boolean): void {
+    this.lookupMode = enabled;
+    this.lookupStart = null;
+    this.bgEl?.toggleClass("mia-lookup-mode", enabled);
+    this.engine?.setInputEnabled(!enabled);
+
+    if (!enabled) {
+      this.clearLookupMark();
+      closeLookupPopup();
       window.getSelection()?.removeAllRanges();
     }
-    this.updateSelectBadge();
+
+    this.updateLookupBadge();
     this.updateToolbar();
-    if (this.selectMode) {
-      new Notice("用手指拖动选择文字，然后点「查词」。", 5000);
+
+    if (enabled) {
+      new Notice("选词模式：用笔点一个词直接查，按住划一段查整句。再点「完成」回到书写。", 5000);
     }
   }
 
-  private updateSelectBadge(): void {
-    this.selectBadge?.remove();
-    this.selectBadge = null;
-    if (this.selectMode) {
-      this.selectBadge = this.rootEl.createDiv({
+  private updateLookupBadge(): void {
+    this.lookupBadge?.remove();
+    this.lookupBadge = null;
+    if (this.lookupMode) {
+      this.lookupBadge = this.rootEl.createDiv({
         cls: "mia-select-badge",
-        text: "选词模式 · 用手指拖动选择"
+        text: "选词中 · 点单词直接查，划线查整句"
       });
     }
+  }
+
+  private onLookupPointerDown = (event: PointerEvent): void => {
+    if (!this.lookupMode) return;
+    if (this.lookupStart) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+
+    this.lookupStart = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      time: Date.now(),
+      type: event.pointerType
+    };
+
+    if (event.pointerType !== "touch") {
+      event.preventDefault();
+      try {
+        this.pageEl.setPointerCapture(event.pointerId);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  private onLookupPointerMove = (event: PointerEvent): void => {
+    if (!this.lookupStart || event.pointerId !== this.lookupStart.id) return;
+    if (event.pointerType !== "touch") event.preventDefault();
+  };
+
+  private onLookupPointerUp = (event: PointerEvent): void => {
+    const start = this.lookupStart;
+    if (!start || event.pointerId !== start.id) return;
+    this.lookupStart = null;
+    this.releaseLookupCapture(event.pointerId);
+    if (!this.lookupMode) return;
+
+    const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+    const quick = Date.now() - start.time < 260;
+    if (start.type === "touch" && distance > 10) return;
+    if (distance > 220) return;
+
+    if (distance <= 12 || (quick && distance <= 26)) {
+      void this.lookupAtPoint(event.clientX, event.clientY);
+    } else {
+      void this.lookupInRange(start.x, start.y, event.clientX, event.clientY);
+    }
+  };
+
+  private onLookupPointerCancel = (event: PointerEvent): void => {
+    if (!this.lookupStart || event.pointerId !== this.lookupStart.id) return;
+    this.lookupStart = null;
+    this.releaseLookupCapture(event.pointerId);
+  };
+
+  private releaseLookupCapture(pointerId: number): void {
+    try {
+      if (this.pageEl.hasPointerCapture(pointerId)) {
+        this.pageEl.releasePointerCapture(pointerId);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private async lookupAtPoint(clientX: number, clientY: number): Promise<void> {
+    if (this.isPdf) {
+      const hit = await this.hitPdf(clientX, clientY);
+      if (!hit) {
+        noticeEmptySelection();
+        return;
+      }
+      this.showLookupHit(hit.text, hit.rect);
+      return;
+    }
+
+    const hit = wordAtPoint(this.bgEl, clientX, clientY);
+    if (!hit) {
+      noticeEmptySelection();
+      return;
+    }
+    this.showLookupHit(hit.text, hit.rect);
+  }
+
+  private async lookupInRange(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number
+  ): Promise<void> {
+    if (this.isPdf) {
+      const hit = await this.hitPdf(x1, y1, x2, y2);
+      if (!hit) {
+        noticeEmptySelection();
+        return;
+      }
+      this.showLookupHit(hit.text, hit.rect);
+      return;
+    }
+
+    const hit = textBetweenPoints(this.bgEl, x1, y1, x2, y2);
+    if (hit) {
+      this.showLookupHit(hit.text, hit.rect);
+      return;
+    }
+    void this.lookupAtPoint(x1, y1);
+  }
+
+  private showLookupHit(text: string, rect: DOMRect | null): void {
+    const value = normalizePhrase(text);
+    if (!value) {
+      noticeEmptySelection();
+      return;
+    }
+
+    if (rect && rect.width > 0) this.markLookupRect(rect);
+
+    const anchor = rect
+      ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+      : {
+          left: window.innerWidth / 2 - 40,
+          top: window.innerHeight * 0.35,
+          right: window.innerWidth / 2 + 40,
+          bottom: window.innerHeight * 0.35 + 30
+        };
+
+    showLookupPopup({
+      text: value,
+      anchor,
+      onDetail: (query) => new LookupModal(this.app, query).open()
+    });
+  }
+
+  private markLookupRect(rect: DOMRect): void {
+    this.clearLookupMark();
+    if (!this.pageEl) return;
+
+    const pageRect = this.pageEl.getBoundingClientRect();
+    const mark = this.pageEl.createDiv({ cls: "mia-lookup-mark" });
+    mark.style.left = `${(rect.left - pageRect.left) / this.zoom - 2}px`;
+    mark.style.top = `${(rect.top - pageRect.top) / this.zoom - 2}px`;
+    mark.style.width = `${rect.width / this.zoom + 4}px`;
+    mark.style.height = `${rect.height / this.zoom + 4}px`;
+    this.lookupMarkEl = mark;
+
+    window.setTimeout(() => {
+      if (this.lookupMarkEl === mark) this.clearLookupMark();
+    }, 2200);
+  }
+
+  private clearLookupMark(): void {
+    this.lookupMarkEl?.remove();
+    this.lookupMarkEl = null;
+  }
+
+  private async pdfTextFor(page: PdfPage): Promise<PdfTextItem[]> {
+    if (page.textItems) return page.textItems;
+    const items = await buildPdfTextItems(page.page, page.baseScale);
+    page.textItems = items;
+    return items;
+  }
+
+  private async hitPdf(
+    clientX: number,
+    clientY: number,
+    endX?: number,
+    endY?: number
+  ): Promise<{ text: string; rect: DOMRect } | null> {
+    const pageRect = this.pageEl.getBoundingClientRect();
+    const localX = (clientX - pageRect.left) / this.zoom;
+    const localY = (clientY - pageRect.top) / this.zoom;
+
+    const target = this.pdfPages.find(
+      (item) => localY >= item.top && localY <= item.top + item.height
+    );
+    if (!target) return null;
+
+    const items = await this.pdfTextFor(target);
+    if (items.length === 0) {
+      new Notice("这一页没有文本层（可能是扫描版），请用「查词」粘贴文字。", 5000);
+      return null;
+    }
+
+    const innerY = localY - target.top;
+    const toClient = (x: number, y: number, width: number, height: number): DOMRect =>
+      new DOMRect(
+        pageRect.left + x * this.zoom,
+        pageRect.top + (target.top + y) * this.zoom,
+        width * this.zoom,
+        height * this.zoom
+      );
+
+    if (endX !== undefined && endY !== undefined) {
+      const endLocalX = (endX - pageRect.left) / this.zoom;
+      const endLocalY = (endY - pageRect.top) / this.zoom - target.top;
+      const phrase = textInPdfBox(items, localX, innerY, endLocalX, endLocalY);
+      if (phrase) {
+        return {
+          text: phrase.text,
+          rect: toClient(phrase.x, phrase.y, phrase.width, phrase.height)
+        };
+      }
+    }
+
+    const word = wordInPdfItems(items, localX, innerY);
+    if (!word) return null;
+    return {
+      text: word.text,
+      rect: toClient(word.x, word.y, word.width, word.height)
+    };
   }
 
   private widthRange: HTMLInputElement | null = null;
@@ -954,10 +1195,10 @@ export class InkView extends FileView {
     });
 
     this.toolbarEl.querySelectorAll<HTMLElement>("[data-select]").forEach((el) => {
-      el.toggleClass("is-active", this.selectMode);
+      el.toggleClass("is-active", this.lookupMode);
     });
-    if (this.selectLabelEl) {
-      this.selectLabelEl.setText(this.selectMode ? "完成" : "选词");
+    if (this.lookupLabelEl) {
+      this.lookupLabelEl.setText(this.lookupMode ? "完成" : "选词");
     }
 
     const width =

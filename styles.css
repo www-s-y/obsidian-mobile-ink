@@ -52,11 +52,27 @@
   height: auto;
 }
 
-.mia-bg.mia-select-mode,
-.mia-bg.mia-select-mode * {
-  -webkit-user-select: text;
-  user-select: text;
-  -webkit-touch-callout: default;
+.mia-bg.mia-lookup-mode {
+  cursor: text;
+}
+
+.mia-lookup-mark {
+  position: absolute;
+  z-index: 5;
+  border-radius: 4px;
+  background: rgba(255, 213, 74, 0.42);
+  box-shadow: inset 0 0 0 1px rgba(224, 164, 0, 0.55);
+  pointer-events: none;
+  animation: mia-mark-in 0.16s ease-out;
+}
+
+@keyframes mia-mark-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 .mia-select-badge {
@@ -524,4 +540,119 @@ body.is-mobile .mia-lookup-modal {
 
 body.is-mobile .mia-lookup-result {
   max-height: 40vh;
+}
+
+/* Floating lookup card, anchored to the tapped word */
+
+.mia-popup {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  max-height: min(58vh, 440px);
+  border-radius: 14px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.26);
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  pointer-events: none;
+}
+
+.mia-popup.is-interactive {
+  pointer-events: auto;
+}
+
+.mia-popup.is-placed {
+  opacity: 1;
+  transform: none;
+}
+
+.mia-popup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 6px 6px 12px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.mia-popup-query {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mia-popup-close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.mia-popup-close:hover {
+  background: var(--background-modifier-hover);
+}
+
+.mia-popup-body {
+  padding: 10px 12px 12px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mia-popup-body .mia-word-title {
+  font-size: 19px;
+}
+
+.mia-popup-body .mia-word-translation {
+  margin: 5px 0 2px;
+  font-size: 15px;
+}
+
+.mia-popup-body .mia-meaning {
+  margin-top: 9px;
+  padding-top: 7px;
+}
+
+.mia-popup-body .mia-def {
+  margin: 4px 0;
+}
+
+.mia-popup-body .mia-def-text {
+  font-size: 13px;
+}
+
+.mia-popup-foot {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.mia-popup-foot button {
+  min-height: 30px;
+  padding: 2px 12px;
+  font-size: 12px;
+}
+
+body.is-mobile .mia-popup {
+  max-height: 52vh;
+}
+
+body.is-mobile .mia-popup-foot button {
+  min-height: 34px;
 }

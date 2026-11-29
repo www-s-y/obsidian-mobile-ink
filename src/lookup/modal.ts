@@ -1,12 +1,6 @@
 import { App, Modal, Notice } from "obsidian";
-import {
-  DictEntry,
-  LookupError,
-  detectDirection,
-  isDictionaryCandidate,
-  lookupDictionary,
-  translateText
-} from "./api";
+import { detectDirection, isDictionaryCandidate } from "./api";
+import { lookupErrorMessage, lookupWordResult, renderLookupResult, translateResult } from "./card";
 
 export class LookupModal extends Modal {
   private inputEl!: HTMLTextAreaElement;
@@ -137,18 +131,10 @@ export class LookupModal extends Modal {
     this.loading("查询中…");
 
     try {
-      const [dict, translation] = await Promise.allSettled([
-        lookupDictionary(text),
-        translateText(text, "en", "zh-CN")
-      ]);
-
-      this.renderWord(
-        dict.status === "fulfilled" ? dict.value : null,
-        translation.status === "fulfilled" ? translation.value : null,
-        dict.status === "rejected" ? dict.reason : null,
-        translation.status === "rejected" ? translation.reason : null,
-        text
-      );
+      const result = await lookupWordResult(text);
+      this.render(result);
+    } catch (error) {
+      this.renderError(error);
     } finally {
       this.setBusy(false);
     }
@@ -171,134 +157,19 @@ export class LookupModal extends Modal {
     this.loading("翻译中…");
 
     try {
-      const translated = await translateText(text, direction.from, direction.to);
-      this.renderTranslation(translated, direction.label);
-    } catch (error) {
-      this.renderError(error);
+      const result = await translateResult(text);
+      this.render({ ...result, directionLabel: direction.label });
     } finally {
       this.setBusy(false);
     }
   }
 
-  private renderWord(
-    entry: DictEntry | null,
-    translation: string | null,
-    dictError: unknown,
-    translationError: unknown,
-    query: string
-  ): void {
-    this.resultEl.empty();
-
-    if (!entry && !translation) {
-      const primary =
-        [translationError, dictError].find(
-          (error) => error instanceof LookupError && error.code !== "not-found"
-        ) ??
-        dictError ??
-        translationError ??
-        new Error("查询失败");
-      this.renderError(primary);
-      return;
-    }
-
-    const card = this.resultEl.createDiv({ cls: "mia-word" });
-    const head = card.createDiv({ cls: "mia-word-head" });
-    head.createEl("span", { cls: "mia-word-title", text: entry?.word ?? query });
-
-    if (entry?.phonetic) {
-      head.createEl("span", { cls: "mia-word-phonetic", text: entry.phonetic });
-    }
-    if (entry?.audio) {
-      const audioBtn = head.createEl("button", { cls: "mia-audio-btn", text: "发音" });
-      audioBtn.addEventListener("click", () => this.playAudio(entry.audio as string));
-    }
-
-    if (translation) {
-      const row = card.createDiv({ cls: "mia-word-translation" });
-      row.createSpan({ text: translation });
-      const copy = row.createEl("button", { cls: "mia-copy-btn", text: "复制" });
-      copy.addEventListener("click", () => void this.copy(translation, copy));
-    }
-
-    if (!entry) {
-      const message =
-        dictError instanceof LookupError && dictError.code === "not-found"
-          ? "词典未收录这个词，下面是机器翻译。"
-          : "词典暂时不可用，下面是机器翻译。";
-      card.createDiv({ cls: "mia-word-missing", text: message });
-      return;
-    }
-
-    for (const meaning of entry.meanings) {
-      if (meaning.definitions.length === 0) continue;
-      const block = card.createDiv({ cls: "mia-meaning" });
-      if (meaning.partOfSpeech) {
-        block.createDiv({ cls: "mia-pos", text: meaning.partOfSpeech });
-      }
-      for (const definition of meaning.definitions) {
-        const row = block.createDiv({ cls: "mia-def" });
-        row.createDiv({ cls: "mia-def-text", text: definition.definition });
-        if (definition.example) {
-          row.createDiv({ cls: "mia-def-example", text: definition.example });
-        }
-      }
-    }
-
-    if (translationError instanceof LookupError && translationError.code === "quota") {
-      card.createDiv({ cls: "mia-lookup-note", text: "中文翻译额度已用完，仅显示英文释义。" });
-    }
-  }
-
-  private renderTranslation(translated: string, label: string): void {
-    this.resultEl.empty();
-    const card = this.resultEl.createDiv({ cls: "mia-translation-card" });
-    const head = card.createDiv({ cls: "mia-translation-head" });
-    head.createSpan({ cls: "mia-translation-dir", text: label });
-    const copy = head.createEl("button", { cls: "mia-copy-btn", text: "复制" });
-    copy.addEventListener("click", () => void this.copy(translated, copy));
-    card.createDiv({ cls: "mia-translation", text: translated });
+  private render(result: Parameters<typeof renderLookupResult>[1]): void {
+    renderLookupResult(this.resultEl, result);
   }
 
   private renderError(error: unknown): void {
     this.resultEl.empty();
-    this.resultEl.createDiv({ cls: "mia-lookup-error", text: this.errorMessage(error) });
-  }
-
-  private errorMessage(error: unknown): string {
-    if (error instanceof LookupError) {
-      switch (error.code) {
-        case "not-found":
-          return "没有找到这个词。";
-        case "quota":
-          return "今日免费翻译额度可能已用完（MyMemory 约 5000 字符/天）。明天再试，或缩短文本。";
-        case "network":
-          return "网络不可用或请求超时，请检查连接。";
-        case "empty":
-          return "没有可查询的内容。";
-        default:
-          return error.message || "服务暂时不可用。";
-      }
-    }
-    return "查询失败，请稍后再试。";
-  }
-
-  private async copy(text: string, button: HTMLButtonElement): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      new Notice("复制失败，请长按选择文本。");
-      return;
-    }
-    button.setText("已复制");
-    window.setTimeout(() => button.setText("复制"), 1500);
-  }
-
-  private playAudio(url: string): void {
-    try {
-      const audio = new Audio(url);
-      void audio.play().catch(() => new Notice("无法播放发音。"));
-    } catch {
-      new Notice("无法播放发音。");
-    }
+    this.resultEl.createDiv({ cls: "mia-lookup-error", text: lookupErrorMessage(error) });
   }
 }
