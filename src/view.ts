@@ -1,6 +1,7 @@
 import {
   FileView,
   MarkdownRenderer,
+  Menu,
   Notice,
   TFile,
   WorkspaceLeaf,
@@ -315,7 +316,13 @@ export class InkView extends FileView {
   }
 
   private buildShell(): void {
+    // Obsidian's sidebar swipe handler walks up from the touch target and bails
+    // out when it finds this attribute, so a resting palm cannot pull the
+    // sidebars open while writing.
+    this.contentEl.setAttribute("data-ignore-swipe", "true");
+
     this.rootEl = this.contentEl.createDiv({ cls: "mia-root" });
+    this.rootEl.setAttribute("data-ignore-swipe", "true");
     this.scrollEl = this.rootEl.createDiv({ cls: "mia-scroll" });
     this.scrollEl.tabIndex = -1;
     this.pageEl = this.scrollEl.createDiv({ cls: "mia-page" });
@@ -786,15 +793,20 @@ export class InkView extends FileView {
   }
 
   private buildToolbar(): void {
+    this.closeColorPopover();
     this.toolbarEl.empty();
     this.colorLabelEl = null;
+    this.colorDotEl = null;
+    this.colorPopoverEl = null;
+    this.fabDotEl = null;
+    this.fabIconEl = null;
     this.widthRange = null;
     this.widthLabel = null;
     this.zoomLabel = null;
     this.pageLabel = null;
 
-    const toolsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-tools" });
-    const toolGroup = toolsRow.createDiv({ cls: "mia-group" });
+    const row = this.toolbarEl.createDiv({ cls: "mia-row mia-row-main" });
+    const toolGroup = row.createDiv({ cls: "mia-group" });
 
     const addTool = (tool: Tool, icon: string, label: string, short: string) => {
       const btn = this.iconButton(
@@ -805,6 +817,7 @@ export class InkView extends FileView {
           if (this.lookupMode) this.setLookupMode(false);
           this.toolState.tool = tool;
           if (tool !== "highlighter" && this.toolState.width > 24) this.toolState.width = 24;
+          this.closeColorPopover();
           this.updateToolbar();
           this.engine?.scheduleLive();
         },
@@ -817,11 +830,84 @@ export class InkView extends FileView {
     addTool("highlighter", "highlighter", "荧光笔", "荧光笔");
     addTool("eraser", "eraser", "橡皮（整笔擦除）", "橡皮");
 
-    const colorGroup = toolsRow.createDiv({ cls: "mia-group mia-colors" });
-    this.colorLabelEl = colorGroup.createSpan({ cls: "mia-group-label", text: "颜色" });
+    const colorBtn = row.createEl("button", {
+      cls: "mia-btn mia-color-btn",
+      attr: { type: "button", "aria-label": "选择颜色和粗细", title: "颜色与粗细" }
+    });
+    this.colorDotEl = colorBtn.createSpan({ cls: "mia-color-dot" });
+    this.colorLabelEl = colorBtn.createSpan({ cls: "mia-btn-label", text: "颜色" });
+    colorBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.toggleColorPopover();
+    });
+
+    this.lookupLabelEl = null;
+    if (this.plugin.settings.enableLookup) {
+      const lookupGroup = row.createDiv({ cls: "mia-group" });
+      const lookupBtn = this.iconButton(
+        lookupGroup,
+        "text-select",
+        "选词：点单词直接查，圈住一段查整段",
+        () => this.toggleLookupMode(),
+        "选词"
+      );
+      lookupBtn.dataset.select = "1";
+      this.lookupLabelEl = lookupBtn.querySelector<HTMLElement>(".mia-btn-label");
+      this.iconButton(
+        lookupGroup,
+        "book-open",
+        "查词 / 翻译（手动输入或粘贴）",
+        () => this.openLookup(),
+        "查词"
+      );
+    }
+    this.builtLookupEnabled = this.plugin.settings.enableLookup;
+
+    const historyGroup = row.createDiv({ cls: "mia-group" });
+    this.iconButton(historyGroup, "undo-2", "撤销", () => {
+      this.engine?.undo();
+      this.updateToolbar();
+    }, "撤销");
+    this.iconButton(historyGroup, "redo-2", "重做", () => {
+      this.engine?.redo();
+      this.updateToolbar();
+    }, "重做");
+
+    const tail = row.createDiv({ cls: "mia-group mia-tail" });
+    this.iconButton(tail, "more-horizontal", "更多操作", () => this.openMoreMenu(), "更多");
+    this.iconButton(tail, "chevron-down", "收起工具栏", () => this.setToolbarCollapsed(true), "收起");
+
+    const fab = this.toolbarEl.createEl("button", {
+      cls: "mia-fab",
+      attr: { type: "button", "aria-label": "展开工具栏", title: "展开工具栏" }
+    });
+    this.fabIconEl = fab.createSpan({ cls: "mia-fab-icon" });
+    this.fabDotEl = fab.createSpan({ cls: "mia-fab-dot" });
+    fab.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.setToolbarCollapsed(false);
+    });
+
+    this.buildColorPopover();
+    this.toolbarEl.toggleClass("is-collapsed", Boolean(this.plugin.settings.toolbarCollapsed));
+    this.updateToolbar();
+
+    window.requestAnimationFrame(() => this.updateScrollPadding());
+  }
+
+  private buildColorPopover(): void {
+    const pop = this.toolbarEl.createDiv({ cls: "mia-popover" });
+    this.colorPopoverEl = pop;
+    pop.addEventListener("pointerdown", (event) => event.stopPropagation());
+
+    pop.createDiv({ cls: "mia-popover-title", text: "颜色与粗细" });
+
+    const grid = pop.createDiv({ cls: "mia-color-grid" });
     for (const color of COLORS) {
       const name = COLOR_NAMES[color] ?? color;
-      const btn = colorGroup.createEl("button", {
+      const btn = grid.createEl("button", {
         cls: "mia-color",
         attr: { type: "button", "aria-label": `颜色 ${name}`, title: name }
       });
@@ -832,23 +918,16 @@ export class InkView extends FileView {
       btn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (this.lookupMode) this.setLookupMode(false);
-        if (this.toolState.tool === "highlighter") {
-          this.toolState.highlighterColor = color;
-        } else {
-          this.toolState.color = color;
-          if (this.toolState.tool === "eraser") this.toolState.tool = "pen";
-        }
-        this.updateToolbar();
+        this.applyColor(color);
       });
     }
 
-    const widthGroup = toolsRow.createDiv({ cls: "mia-group mia-width" });
-    widthGroup.createSpan({ cls: "mia-group-label", text: "粗细" });
-    const range = widthGroup.createEl("input", {
+    const widthRow = pop.createDiv({ cls: "mia-popover-row" });
+    widthRow.createSpan({ cls: "mia-group-label", text: "粗细" });
+    const range = widthRow.createEl("input", {
       attr: { type: "range", min: "1", max: "48", step: "0.5", "aria-label": "笔宽" }
     });
-    const valueLabel = widthGroup.createSpan({ cls: "mia-width-value" });
+    const valueLabel = widthRow.createSpan({ cls: "mia-width-value" });
     range.addEventListener("input", () => {
       const value = Number(range.value);
       if (this.lookupMode) this.setLookupMode(false);
@@ -863,57 +942,95 @@ export class InkView extends FileView {
     });
     this.widthRange = range;
     this.widthLabel = valueLabel;
+  }
 
-    const actionsRow = this.toolbarEl.createDiv({ cls: "mia-row mia-row-actions" });
-    this.lookupLabelEl = null;
-    if (this.plugin.settings.enableLookup) {
-      const lookupGroup = actionsRow.createDiv({ cls: "mia-group" });
-      const lookupBtn = this.iconButton(
-        lookupGroup,
-        "text-select",
-        "选词：点单词直接查，圈住一段查整段",
-        () => this.toggleLookupMode(),
-        "选词"
-      );
-      lookupBtn.dataset.select = "1";
-      this.lookupLabelEl = lookupBtn.querySelector<HTMLElement>(".mia-btn-label");
-      this.iconButton(lookupGroup, "book-open", "查词 / 翻译（手动输入或粘贴）", () => this.openLookup(), "查词");
+  private applyColor(color: string): void {
+    if (this.lookupMode) this.setLookupMode(false);
+    if (this.toolState.tool === "highlighter") {
+      this.toolState.highlighterColor = color;
+    } else {
+      this.toolState.color = color;
+      if (this.toolState.tool === "eraser") this.toolState.tool = "pen";
     }
-    this.builtLookupEnabled = this.plugin.settings.enableLookup;
+    this.updateToolbar();
+  }
 
-    this.iconButton(actionsRow, "undo-2", "撤销", () => {
-      this.engine?.undo();
-      this.updateToolbar();
-    }, "撤销");
-    this.iconButton(actionsRow, "redo-2", "重做", () => {
-      this.engine?.redo();
-      this.updateToolbar();
-    }, "重做");
-    this.iconButton(actionsRow, "trash-2", "清空全部标注", () => {
-      this.engine?.clear();
-      this.updateToolbar();
-    }, "清空全部");
-
-    const zoomGroup = actionsRow.createDiv({ cls: "mia-group" });
-    this.iconButton(zoomGroup, "zoom-out", "缩小", () => this.applyZoom(this.zoom - 0.2), "缩小");
-    this.zoomLabel = zoomGroup.createSpan({ cls: "mia-zoom-label" });
-    this.iconButton(zoomGroup, "zoom-in", "放大", () => this.applyZoom(this.zoom + 0.2), "放大");
-
-    if (this.isPdf) {
-      const pageGroup = actionsRow.createDiv({ cls: "mia-group" });
-      this.iconButton(pageGroup, "chevron-left", "上一页", () => this.goToPage(-1), "上一页");
-      this.pageLabel = pageGroup.createSpan({ cls: "mia-page-label" });
-      this.iconButton(pageGroup, "chevron-right", "下一页", () => this.goToPage(1), "下一页");
+  private toggleColorPopover(): void {
+    if (this.colorPopoverEl?.hasClass("is-open")) {
+      this.closeColorPopover();
+      return;
     }
+    this.openColorPopover();
+  }
 
-    const tail = actionsRow.createDiv({ cls: "mia-group mia-tail" });
-    this.iconButton(tail, "refresh-cw", "重新加载（笔记改动后按锚点重排）", () => {
-      const file = this.currentFile ?? this.file;
-      if (file) void this.onLoadFile(file);
-    }, "刷新");
-    this.iconButton(tail, "x", "退出手写标注", () => this.exitView(), "退出");
+  private openColorPopover(): void {
+    const pop = this.colorPopoverEl;
+    if (!pop) return;
+    this.closeColorPopover();
+    pop.addClass("is-open");
 
+    const onDocPointerDown = (event: PointerEvent): void => {
+      const target = event.target as HTMLElement | null;
+      if (target && (pop.contains(target) || target.closest(".mia-color-btn"))) return;
+      this.closeColorPopover();
+    };
+    window.setTimeout(() => {
+      document.addEventListener("pointerdown", onDocPointerDown, true);
+    }, 0);
+    this.colorOutsideHandler = onDocPointerDown;
+  }
+
+  private closeColorPopover(): void {
+    this.colorPopoverEl?.removeClass("is-open");
+    if (this.colorOutsideHandler) {
+      document.removeEventListener("pointerdown", this.colorOutsideHandler, true);
+      this.colorOutsideHandler = null;
+    }
+  }
+
+  private setToolbarCollapsed(collapsed: boolean): void {
+    if (collapsed) this.closeColorPopover();
+    this.toolbarEl.toggleClass("is-collapsed", collapsed);
+    this.plugin.settings.toolbarCollapsed = collapsed;
+    void this.plugin.saveSettings();
     window.requestAnimationFrame(() => this.updateScrollPadding());
+  }
+
+  private openMoreMenu(): void {
+    const menu = new Menu();
+
+    menu.addItem((item) =>
+      item.setTitle("清空全部标注").setIcon("trash-2").onClick(() => {
+        this.engine?.clear();
+        this.updateToolbar();
+      })
+    );
+    menu.addSeparator();
+    menu.addItem((item) =>
+      item.setTitle(`放大（${Math.round(this.zoom * 100)}%）`).setIcon("zoom-in").onClick(() => {
+        this.applyZoom(this.zoom + 0.2);
+      })
+    );
+    menu.addItem((item) =>
+      item.setTitle("缩小").setIcon("zoom-out").onClick(() => this.applyZoom(this.zoom - 0.2))
+    );
+    if (this.isPdf) {
+      menu.addItem((item) => item.setTitle("上一页").setIcon("chevron-up").onClick(() => this.goToPage(-1)));
+      menu.addItem((item) => item.setTitle("下一页").setIcon("chevron-down").onClick(() => this.goToPage(1)));
+    }
+    menu.addSeparator();
+    menu.addItem((item) =>
+      item.setTitle("按锚点重新加载").setIcon("refresh-cw").onClick(() => {
+        const file = this.currentFile ?? this.file;
+        if (file) void this.onLoadFile(file);
+      })
+    );
+    menu.addItem((item) =>
+      item.setTitle("退出手写标注").setIcon("x").onClick(() => this.exitView())
+    );
+
+    const rect = this.toolbarEl.getBoundingClientRect();
+    menu.showAtPosition({ x: rect.right, y: rect.top - 8 });
   }
 
   private updateScrollPadding(): void {
@@ -1436,6 +1553,11 @@ export class InkView extends FileView {
   private widthRange: HTMLInputElement | null = null;
   private widthLabel: HTMLElement | null = null;
   private colorLabelEl: HTMLElement | null = null;
+  private colorDotEl: HTMLElement | null = null;
+  private colorPopoverEl: HTMLElement | null = null;
+  private fabDotEl: HTMLElement | null = null;
+  private fabIconEl: HTMLElement | null = null;
+  private colorOutsideHandler: ((event: PointerEvent) => void) | null = null;
   private zoomLabel: HTMLElement | null = null;
   private pageLabel: HTMLElement | null = null;
 
@@ -1490,6 +1612,22 @@ export class InkView extends FileView {
 
     if (this.colorLabelEl) {
       this.colorLabelEl.setText(this.toolState.tool === "highlighter" ? "高亮色" : "颜色");
+    }
+
+    const inkColor =
+      this.toolState.tool === "highlighter"
+        ? this.toolState.highlighterColor
+        : this.toolState.color;
+    if (this.colorDotEl) this.colorDotEl.style.backgroundColor = inkColor;
+    if (this.fabDotEl) this.fabDotEl.style.backgroundColor = inkColor;
+    if (this.fabIconEl) {
+      const icon =
+        this.toolState.tool === "highlighter"
+          ? "highlighter"
+          : this.toolState.tool === "eraser"
+            ? "eraser"
+            : "pencil";
+      setIcon(this.fabIconEl, icon);
     }
 
     this.toolbarEl.querySelectorAll<HTMLElement>("[data-select]").forEach((el) => {

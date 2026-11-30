@@ -5,6 +5,8 @@ import {
   detectDirection,
   isDictionaryCandidate,
   lookupDictionary,
+  partOfSpeechZh,
+  translateDefinitions,
   translateText
 } from "./api";
 
@@ -19,14 +21,17 @@ export type LookupResult = {
 };
 
 /** Dictionary entry plus a Chinese gloss; never throws for partial failures. */
-export async function lookupWordResult(text: string): Promise<LookupResult> {
+export async function lookupWordResult(
+  text: string,
+  onUpdate?: (result: LookupResult) => void
+): Promise<LookupResult> {
   const query = text.trim();
   const [entry, translation] = await Promise.allSettled([
     lookupDictionary(query),
     translateText(query, "en", "zh-CN")
   ]);
 
-  return {
+  const result: LookupResult = {
     query,
     kind: "word",
     directionLabel: "英 → 中",
@@ -35,6 +40,16 @@ export async function lookupWordResult(text: string): Promise<LookupResult> {
     dictError: entry.status === "rejected" ? entry.reason : null,
     translationError: translation.status === "rejected" ? translation.reason : null
   };
+
+  if (result.entry && onUpdate) {
+    onUpdate(result);
+    await translateDefinitions(result.entry);
+    onUpdate(result);
+  } else if (result.entry) {
+    await translateDefinitions(result.entry);
+  }
+
+  return result;
 }
 
 /**
@@ -69,10 +84,14 @@ export function lookupWordStreaming(
     };
 
     lookupDictionary(query)
-      .then((value) => {
+      .then(async (value) => {
         entry = value;
         dictError = null;
         if (entry || translation) onUpdate(snapshot());
+        if (entry) {
+          await translateDefinitions(entry);
+          onUpdate(snapshot());
+        }
       })
       .catch((error) => {
         dictError = error;
@@ -199,17 +218,27 @@ export function renderLookupResult(
     return;
   }
 
-  const meanings = compact ? entry.meanings.slice(0, 2) : entry.meanings;
+  const meanings = compact ? entry.meanings.slice(0, 3) : entry.meanings;
   for (const meaning of meanings) {
     if (meaning.definitions.length === 0) continue;
     const block = card.createDiv({ cls: "mia-meaning" });
+
     if (meaning.partOfSpeech) {
-      block.createDiv({ cls: "mia-pos", text: meaning.partOfSpeech });
+      const posRow = block.createDiv({ cls: "mia-pos" });
+      posRow.createSpan({ cls: "mia-pos-en", text: meaning.partOfSpeech });
+      const posZh = partOfSpeechZh(meaning.partOfSpeech);
+      if (posZh) posRow.createSpan({ cls: "mia-pos-zh", text: posZh });
     }
-    const definitions = compact ? meaning.definitions.slice(0, 2) : meaning.definitions;
+
+    const definitions = compact ? meaning.definitions.slice(0, 3) : meaning.definitions;
     for (const definition of definitions) {
       const row = block.createDiv({ cls: "mia-def" });
-      row.createDiv({ cls: "mia-def-text", text: definition.definition });
+      if (definition.zh) {
+        row.createDiv({ cls: "mia-def-zh", text: definition.zh });
+        row.createDiv({ cls: "mia-def-text is-secondary", text: definition.definition });
+      } else {
+        row.createDiv({ cls: "mia-def-text", text: definition.definition });
+      }
       if (definition.example && !compact) {
         row.createDiv({ cls: "mia-def-example", text: definition.example });
       }

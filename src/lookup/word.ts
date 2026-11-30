@@ -3,6 +3,10 @@ export type TextHit = {
   text: string;
   /** client rect for DOM hits, page-local rect for PDF hits */
   rect: DOMRect | null;
+  /** DOM hits carry the source text node and word offsets */
+  node?: Text;
+  start?: number;
+  end?: number;
 };
 
 const LATIN = /[0-9A-Za-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff'’_-]/;
@@ -188,7 +192,7 @@ function hitFromCaret(
     return null;
   }
 
-  return { text, rect };
+  return { text, rect, node, start: span.start, end: span.end };
 }
 
 /** The word under a client-space point inside `root`. */
@@ -332,7 +336,13 @@ export function collectWordsInPolygon(
   const step = Math.max(7, Math.ceil(Math.sqrt(area / maxSamples)));
 
   const seen = new Set<string>();
-  const found: Array<{ text: string; rect: DOMRect }> = [];
+  const found: Array<{
+    text: string;
+    rect: DOMRect;
+    node?: Text;
+    start?: number;
+    end?: number;
+  }> = [];
 
   for (let y = minY + step / 2; y <= maxY; y += step) {
     for (let x = minX + step / 2; x <= maxX; x += step) {
@@ -347,7 +357,13 @@ export function collectWordsInPolygon(
       const key = `${item.text}|${Math.round(item.rect.left)}|${Math.round(item.rect.top)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      found.push({ text: item.text, rect: item.rect });
+      found.push({
+        text: item.text,
+        rect: item.rect,
+        node: item.node,
+        start: item.start,
+        end: item.end
+      });
     }
   }
 
@@ -365,16 +381,30 @@ export function collectWordsInPolygon(
   let top = Infinity;
   let right = -Infinity;
   let bottom = -Infinity;
+  let lastNode: Text | null = null;
+  let lastEnd = 0;
 
   for (const item of found) {
     if (!text) {
       text = item.text;
+    } else if (
+      item.node &&
+      item.node === lastNode &&
+      item.start !== undefined &&
+      lastEnd > 0 &&
+      item.start >= lastEnd
+    ) {
+      // Keep the original punctuation and spacing between two circled words.
+      text += item.node.data.slice(lastEnd, item.end ?? item.start);
     } else {
       const prev = text[text.length - 1];
       const next = item.text[0];
       const needsSpace = /[0-9A-Za-z]$/.test(prev) && /^[0-9A-Za-z]/.test(next);
       text += needsSpace ? ` ${item.text}` : item.text;
     }
+
+    lastNode = item.node ?? null;
+    lastEnd = item.end ?? 0;
 
     left = Math.min(left, item.rect.left);
     top = Math.min(top, item.rect.top);

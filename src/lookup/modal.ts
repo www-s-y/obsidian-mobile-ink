@@ -131,7 +131,7 @@ export class LookupModal extends Modal {
     this.loading("查询中…");
 
     try {
-      const result = await lookupWordResult(text);
+      const result = await lookupWordResult(text, (partial) => this.render(partial));
       this.render(result);
     } catch (error) {
       this.renderError(error);

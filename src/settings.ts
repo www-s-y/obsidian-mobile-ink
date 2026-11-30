@@ -9,6 +9,7 @@ export type MobileInkSettings = {
   storageFolder: string;
   hasShownHint: boolean;
   enableLookup: boolean;
+  toolbarCollapsed: boolean;
 };
 
 export const DEFAULT_SETTINGS: MobileInkSettings = {
@@ -18,7 +19,8 @@ export const DEFAULT_SETTINGS: MobileInkSettings = {
   eraserRadius: 18,
   storageFolder: "Ink Annotations",
   hasShownHint: false,
-  enableLookup: true
+  enableLookup: true,
+  toolbarCollapsed: false
 };
 
 export class MobileInkSettingTab extends PluginSettingTab {

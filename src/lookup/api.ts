@@ -1,6 +1,8 @@
 export type DictDefinition = {
   definition: string;
   example?: string;
+  /** Chinese translation of the definition, filled in lazily */
+  zh?: string;
 };
 
 export type DictMeaning = {
@@ -158,10 +160,10 @@ export async function lookupDictionary(word: string): Promise<DictEntry> {
   else if (audio.startsWith("/")) audio = `https://api.dictionaryapi.dev${audio}`;
 
   const meanings: DictMeaning[] = Array.isArray(entry.meanings)
-    ? entry.meanings.slice(0, 3).map((meaning: any) => ({
+    ? entry.meanings.slice(0, 4).map((meaning: any) => ({
         partOfSpeech: typeof meaning?.partOfSpeech === "string" ? meaning.partOfSpeech : "",
         definitions: Array.isArray(meaning?.definitions)
-          ? meaning.definitions.slice(0, 4).map((definition: any) => ({
+          ? meaning.definitions.slice(0, 5).map((definition: any) => ({
               definition: typeof definition?.definition === "string" ? definition.definition : "",
               example: typeof definition?.example === "string" ? definition.example : undefined
             }))
@@ -177,6 +179,82 @@ export async function lookupDictionary(word: string): Promise<DictEntry> {
   };
   dictCache.set(key, result);
   return result;
+}
+
+/**
+ * Fill `definition.zh` with Chinese translations.
+ * All definitions of one word are numbered and sent in a single request (in
+ * chunks of ~420 chars), so a word costs one extra request instead of ten.
+ */
+export async function translateDefinitions(entry: DictEntry, limit = 10): Promise<void> {
+  const pending: DictDefinition[] = [];
+  for (const meaning of entry.meanings) {
+    for (const definition of meaning.definitions) {
+      if (!definition.definition || definition.zh) continue;
+      pending.push(definition);
+      if (pending.length >= limit) break;
+    }
+    if (pending.length >= limit) break;
+  }
+  if (pending.length === 0) return;
+
+  const chunks: DictDefinition[][] = [];
+  let group: DictDefinition[] = [];
+  let size = 0;
+  for (const definition of pending) {
+    const cost = definition.definition.length + 10;
+    if (group.length > 0 && size + cost > 420) {
+      chunks.push(group);
+      group = [];
+      size = 0;
+    }
+    group.push(definition);
+    size += cost;
+  }
+  if (group.length > 0) chunks.push(group);
+
+  for (const chunk of chunks) {
+    const source = chunk.map((item, index) => `${index + 1}. ${item.definition}`).join("\n");
+    let translated = "";
+    try {
+      translated = await translateText(source, "en", "zh-CN");
+    } catch {
+      continue;
+    }
+
+    const byIndex = new Map<number, string>();
+    for (const line of translated.split(/\n+/)) {
+      const match = line.match(/^\s*(\d+)\s*[.、:：]\s*(.+)$/);
+      if (match) byIndex.set(Number(match[1]), match[2].trim());
+    }
+
+    chunk.forEach((item, index) => {
+      const zh = byIndex.get(index + 1);
+      if (zh) item.zh = zh.replace(/[。.]$/, "");
+    });
+  }
+}
+
+const POS_ZH: Record<string, string> = {
+  noun: "名词",
+  verb: "动词",
+  adjective: "形容词",
+  adverb: "副词",
+  pronoun: "代词",
+  preposition: "介词",
+  conjunction: "连词",
+  interjection: "感叹词",
+  exclamation: "感叹词",
+  determiner: "限定词",
+  article: "冠词",
+  numeral: "数词",
+  auxiliary: "助动词",
+  "auxiliary verb": "助动词",
+  "proper noun": "专有名词"
+};
+
+export function partOfSpeechZh(pos: string): string {
+  return POS_ZH[pos.toLowerCase()] ?? "";
 }
 
 export async function translateText(text: string, from: string, to: string): Promise<string> {
