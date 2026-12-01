@@ -113,9 +113,14 @@ export class InkView extends FileView {
   private saveTimer: number | null = null;
   private savePending = false;
   private saveFailed = false;
-  private saving = false;
   private savePromise: Promise<void> | null = null;
-  private saveAgain = false;
+  private saveStateEl: HTMLButtonElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private resizeTimer: number | null = null;
+  private fitScale = 1;
+  private mdLayout: InkFile["mdLayout"];
+  private markdownObserver: ResizeObserver | null = null;
+  private layoutFrame = 0;
 
   constructor(leaf: WorkspaceLeaf, plugin: MobileInkPlugin) {
     super(leaf);
@@ -165,26 +170,25 @@ export class InkView extends FileView {
   }
 
   onOpen(): Promise<void> {
-    let resizeTimer: number | null = null;
+    this.register(this.plugin.storage.subscribe((path) => {
+      if (this.engine && this.currentFile && path === this.plugin.storage.pathFor(this.currentFile)) {
+        this.updateSaveIndicator();
+      }
+    }));
     this.registerDomEvent(document, "visibilitychange", () => {
-      if (document.visibilityState === "hidden") void this.saveNow();
+      if (document.visibilityState === "hidden") {
+        this.engine?.commitActive();
+        void this.saveNow();
+      }
     });
     this.registerDomEvent(window, "pagehide", () => {
+      this.engine?.commitActive();
       void this.saveNow();
     });
-    this.registerDomEvent(window, "resize", () => {
-      if (this.isPdf) this.queuePdfSync();
-      window.requestAnimationFrame(() => this.updateScrollPadding());
-      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-      resizeTimer = window.setTimeout(() => {
-        resizeTimer = null;
-        const file = this.currentFile;
-        if (!file) return;
-        const nextWidth = this.measureWidth();
-        if (Math.abs(nextWidth - this.pageWidth) > 24) {
-          void this.onLoadFile(file);
-        }
-      }, 450);
+    this.registerDomEvent(window, "resize", this.queueResize);
+    this.register(() => {
+      this.resizeObserver?.disconnect();
+      if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
     });
     this.registerDomEvent(document, "selectionchange", () => {
       const text = this.getSelectedText();
@@ -194,10 +198,18 @@ export class InkView extends FileView {
   }
 
   async onLoadFile(file: TFile): Promise<void> {
+    const previous = this.currentFile === file && this.engine ? {
+      top: this.scrollEl.scrollTop / this.zoom,
+      left: this.scrollEl.scrollLeft / this.zoom,
+      zoomFactor: this.zoom / this.fitScale
+    } : null;
     await super.onLoadFile(file);
     this.loadToken++;
     const token = this.loadToken;
+    this.engine?.commitActive();
+    this.engine?.setInputEnabled(false);
     await this.flushSave(this.currentFile);
+    if (token !== this.loadToken) return;
     this.currentFile = file;
     this.destroyEngine();
     this.disposePdf();
@@ -218,6 +230,7 @@ export class InkView extends FileView {
     this.contentEl.addClass("mia-view");
     this.buildShell();
     await nextFrame();
+    if (token !== this.loadToken) return;
 
     this.isPdf = file.extension === "pdf";
     const kind = this.isPdf ? "pdf" : "md";
@@ -229,11 +242,24 @@ export class InkView extends FileView {
           : "#111111";
       this.lastKind = kind;
     }
-    this.pageWidth = this.measureWidth();
-    this.pageEl.style.width = `${this.pageWidth}px`;
-
-    const saved = await this.plugin.storage.load(file);
+    let saved: InkFile | null;
+    try {
+      saved = await this.plugin.storage.load(file);
+    } catch (error) {
+      if (token !== this.loadToken) return;
+      this.showStatus(`标注读取失败，已暂停书写以保护原数据。${String(error)}`);
+      this.saveStateEl?.setText("标注未载入");
+      if (this.saveStateEl) this.saveStateEl.disabled = true;
+      this.statusEl?.createEl("button", { text: "重试读取" })
+        .addEventListener("click", () => void this.onLoadFile(file));
+      this.statusEl?.createEl("button", { text: "回到原笔记" })
+        .addEventListener("click", () => this.exitView());
+      return;
+    }
     if (token !== this.loadToken) return;
+    this.pageWidth = !this.isPdf && saved ? saved.pageWidth : this.measureWidth();
+    this.mdLayout = this.isPdf ? undefined : saved?.mdLayout;
+    this.pageEl.style.width = `${this.pageWidth}px`;
 
     try {
       if (this.isPdf) {
@@ -266,10 +292,27 @@ export class InkView extends FileView {
 
     const strokes = this.restoreStrokes(saved);
     this.engine.load(strokes);
-    this.tiles.sync(this.scrollEl.scrollTop, this.scrollEl.clientHeight);
+    this.fitScale = this.measureFit();
+    this.applyZoom(this.fitScale * (previous?.zoomFactor ?? 1));
+    if (previous) {
+      this.scrollEl.scrollTop = previous.top * this.zoom;
+      this.scrollEl.scrollLeft = previous.left * this.zoom;
+    }
+    this.tiles.sync(this.scrollEl.scrollTop / this.zoom, this.scrollEl.clientHeight / this.zoom);
 
     this.buildToolbar();
     this.updateToolbar();
+    this.updateSaveIndicator();
+    if (!this.isPdf) {
+      this.markdownObserver = new ResizeObserver(() => {
+        if (this.layoutFrame) return;
+        this.layoutFrame = window.requestAnimationFrame(() => {
+          this.layoutFrame = 0;
+          this.refreshMarkdownLayout();
+        });
+      });
+      this.markdownObserver.observe(this.bgEl);
+    }
     window.requestAnimationFrame(() => this.engine?.refreshSize());
 
     if (!this.plugin.settings.hasShownHint) {
@@ -285,6 +328,8 @@ export class InkView extends FileView {
 
   async onUnloadFile(file: TFile): Promise<void> {
     this.loadToken++;
+    this.engine?.commitActive();
+    this.engine?.setInputEnabled(false);
     await this.flushSave(this.currentFile);
     this.currentFile = null;
     this.destroyEngine();
@@ -309,6 +354,7 @@ export class InkView extends FileView {
     this.clearLasso(0);
     closeLookupPopup();
     window.getSelection()?.removeAllRanges();
+    this.engine?.commitActive();
     void this.saveNow();
     this.destroyEngine();
     this.disposePdf();
@@ -330,6 +376,17 @@ export class InkView extends FileView {
     this.tilesEl = this.pageEl.createDiv({ cls: "mia-tiles" });
     this.liveCanvas = this.scrollEl.createEl("canvas", { cls: "mia-live" });
     this.toolbarEl = this.rootEl.createDiv({ cls: "mia-toolbar" });
+    this.saveStateEl = this.rootEl.createEl("button", {
+      cls: "mia-save-state",
+      attr: { type: "button", "aria-live": "polite" },
+      text: "已保存"
+    });
+    this.saveStateEl.addEventListener("click", () => {
+      void this.flushSave().catch((error) => console.error("[mobile-ink] retry failed", error));
+    });
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = new ResizeObserver(this.queueResize);
+    this.resizeObserver.observe(this.scrollEl);
 
     this.scrollEl.addEventListener("scroll", () => {
       if (this.isPdf) this.queuePdfSync();
@@ -364,6 +421,29 @@ export class InkView extends FileView {
     return Math.max(320, Math.min(760, available - 24));
   }
 
+  private measureFit(): number {
+    return Math.min(1, Math.max(0.1, (this.scrollEl.clientWidth - 24) / this.pageWidth));
+  }
+
+  private queueResize = (): void => {
+    if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
+    this.resizeTimer = window.setTimeout(() => {
+      this.resizeTimer = null;
+      if (!this.engine) return;
+      this.engine.commitActive();
+      if (!this.isPdf) {
+        const fit = this.measureFit();
+        const next = this.zoom * fit / this.fitScale;
+        this.fitScale = fit;
+        this.applyZoom(next);
+      } else {
+        this.queuePdfSync();
+      }
+      this.engine.refreshSize();
+      this.updateScrollPadding();
+    }, 120);
+  };
+
   private showStatus(text: string): void {
     if (this.statusEl) this.statusEl.remove();
     this.statusEl = this.rootEl.createDiv({ cls: "mia-status", text });
@@ -373,6 +453,20 @@ export class InkView extends FileView {
     const bgEl = this.bgEl;
     const pageEl = this.pageEl;
     bgEl.addClass("markdown-preview-view", "markdown-rendered");
+    if (!this.mdLayout) {
+      const style = window.getComputedStyle(bgEl);
+      this.mdLayout = {
+        fontSize: style.fontSize,
+        lineHeight: style.lineHeight,
+        paddingX: parseFloat(style.paddingLeft),
+        paddingTop: parseFloat(style.paddingTop)
+      };
+    }
+    bgEl.style.fontSize = this.mdLayout.fontSize;
+    bgEl.style.lineHeight = this.mdLayout.lineHeight;
+    bgEl.style.paddingLeft = `${this.mdLayout.paddingX}px`;
+    bgEl.style.paddingRight = `${this.mdLayout.paddingX}px`;
+    bgEl.style.paddingTop = `${this.mdLayout.paddingTop}px`;
     const markdown = await this.app.vault.cachedRead(file);
     await MarkdownRenderer.render(this.app, markdown, bgEl, file.path, this);
     if (token !== this.loadToken) return;
@@ -503,6 +597,42 @@ export class InkView extends FileView {
     }
 
     this.syncPdfPages();
+  }
+
+  private refreshMarkdownLayout(): void {
+    if (!this.engine || this.isPdf) return;
+    const blocks = buildBlocks(this.bgEl, this.pageEl, this.zoom);
+    const height = Math.max(640, Math.ceil(this.bgEl.scrollHeight));
+    const changed = Math.abs(height - this.metrics.height) > 1 || blocks.length !== this.blocks.length ||
+      blocks.some((block, index) => {
+        const previous = this.blocks[index];
+        return !previous || block.fp !== previous.fp || Math.abs(block.top - previous.top) > 0.5 ||
+          Math.abs(block.left - previous.left) > 0.5 || Math.abs(block.height - previous.height) > 0.5;
+      });
+    if (!changed) return;
+    this.engine.commitActive();
+    this.blocks = blocks;
+    let moved = false;
+    let orphans = 0;
+    for (const stroke of this.engine.strokes) {
+      if (!stroke.anchor || !stroke.pts.length) continue;
+      const position = resolveAnchor(stroke.anchor, blocks);
+      if (!position) { orphans++; continue; }
+      const dx = position.x - stroke.pts[0].x;
+      const dy = position.y - stroke.pts[0].y;
+      if (Math.abs(dx) <= 0.25 && Math.abs(dy) <= 0.25) continue;
+      for (const point of stroke.pts) { point.x += dx; point.y += dy; }
+      moved = true;
+    }
+    if (orphans > 0 && orphans !== this.orphans) new Notice(`有 ${orphans} 处笔迹未找到原锚点，已保留旧位置。`);
+    this.orphans = orphans;
+    this.pageEl.style.height = `${height}px`;
+    this.metrics = { width: this.pageWidth, height };
+    this.engine.setMetrics(this.metrics);
+    this.tiles?.setMetrics(this.metrics);
+    this.tiles?.invalidateGeometry();
+    this.tiles?.sync(this.scrollEl.scrollTop / this.zoom, this.scrollEl.clientHeight / this.zoom);
+    if (moved) this.scheduleSave();
   }
 
   private queuePdfSync(): void {
@@ -700,6 +830,7 @@ export class InkView extends FileView {
 
   private scheduleSave(): void {
     this.savePending = true;
+    this.updateSaveIndicator();
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       this.saveTimer = null;
@@ -712,21 +843,24 @@ export class InkView extends FileView {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    while (this.saving && this.savePromise) {
+    while (this.savePromise) {
       await this.savePromise;
     }
-    this.saveAgain = false;
     await this.saveNow(target);
+    if (target) {
+      try {
+        await this.plugin.storage.retry(target);
+      } catch (error) {
+        console.error("[mobile-ink] pending annotation retained for retry", error);
+      }
+    }
   }
 
   private async saveNow(target: TFile | null = this.currentFile): Promise<void> {
     if (!this.engine || !target) return;
     if (!this.savePending && this.saveTimer === null) return;
-    if (this.saving) {
-      this.saveAgain = true;
-      return;
-    }
-    this.savePending = false;
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = null;
 
     const doc: InkFile = {
       version: 1,
@@ -737,10 +871,11 @@ export class InkView extends FileView {
       pageTops: this.metrics.pageTops,
       pageHeights: this.metrics.pageHeights,
       updatedAt: Date.now(),
+      mdLayout: this.mdLayout,
       strokes: serializeStrokes(this.engine.strokes)
     };
 
-    this.saving = true;
+    this.savePending = false;
     const run = (async () => {
       try {
         await this.plugin.storage.save(target, doc);
@@ -749,7 +884,7 @@ export class InkView extends FileView {
         console.error("[mobile-ink] save failed", error);
         if (!this.saveFailed) {
           this.saveFailed = true;
-          new Notice("标注保存失败，请检查库目录写入权限。");
+          new Notice("标注暂未保存，已保留待写入副本并自动重试。也可点右上角手动重试。", 7000);
         }
       }
     })();
@@ -758,18 +893,26 @@ export class InkView extends FileView {
     try {
       await run;
     } finally {
-      this.saving = false;
-      this.savePromise = null;
-    }
-
-    if (this.saveAgain) {
-      this.saveAgain = false;
-      this.savePending = true;
-      void this.saveNow(this.currentFile);
+      if (this.savePromise === run) this.savePromise = null;
+      this.updateSaveIndicator();
     }
   }
 
+  private updateSaveIndicator(): void {
+    if (!this.saveStateEl || !this.currentFile) return;
+    const state = this.savePending ? "pending" : this.plugin.storage.state(this.currentFile);
+    const labels = { pending: "待保存", saving: "保存中…", error: "保存失败 · 重试", saved: "已保存" };
+    this.saveStateEl.setText(labels[state]);
+    this.saveStateEl.dataset.state = state;
+    this.saveStateEl.setAttribute("aria-label", `${labels[state]}，点击保存或重试`);
+    if (state === "saved") this.saveFailed = false;
+  }
+
   private destroyEngine(): void {
+    this.markdownObserver?.disconnect();
+    this.markdownObserver = null;
+    if (this.layoutFrame) window.cancelAnimationFrame(this.layoutFrame);
+    this.layoutFrame = 0;
     if (this.engine) {
       this.engine.destroy();
       this.engine = null;
@@ -781,10 +924,16 @@ export class InkView extends FileView {
   }
 
   private applyZoom(next: number): void {
-    const value = clamp(Math.round(next * 10) / 10, 0.5, 3);
+    const value = clamp(next, Math.min(0.5, this.fitScale), 3);
     if (Math.abs(value - this.zoom) < 0.001) return;
+    this.engine?.commitActive();
+    const top = this.scrollEl.scrollTop / this.zoom;
+    const center = this.scrollEl.getBoundingClientRect().left + this.scrollEl.clientWidth / 2;
+    const anchorX = (center - this.pageEl.getBoundingClientRect().left) / this.zoom;
     this.zoom = value;
     this.pageEl.style.setProperty("zoom", String(value));
+    this.scrollEl.scrollTop = top * value;
+    this.scrollEl.scrollLeft += this.pageEl.getBoundingClientRect().left + anchorX * value - center;
     if (this.isPdf) this.resetPdfRenders();
     this.tiles?.setZoom(value);
     this.engine?.setZoom(value);
@@ -998,6 +1147,8 @@ export class InkView extends FileView {
 
   private openMoreMenu(): void {
     const menu = new Menu();
+    menu.addItem((item) => item.setTitle("立即保存 / 重试").setIcon("save")
+      .onClick(() => void this.flushSave()));
 
     menu.addItem((item) =>
       item.setTitle("清空全部标注").setIcon("trash-2").onClick(() => {
@@ -1014,6 +1165,8 @@ export class InkView extends FileView {
     menu.addItem((item) =>
       item.setTitle("缩小").setIcon("zoom-out").onClick(() => this.applyZoom(this.zoom - 0.2))
     );
+    menu.addItem((item) => item.setTitle("适合窗口宽度").setIcon("maximize")
+      .onClick(() => this.applyZoom(this.fitScale)));
     if (this.isPdf) {
       menu.addItem((item) => item.setTitle("上一页").setIcon("chevron-up").onClick(() => this.goToPage(-1)));
       menu.addItem((item) => item.setTitle("下一页").setIcon("chevron-down").onClick(() => this.goToPage(1)));
@@ -1463,11 +1616,26 @@ export class InkView extends FileView {
           bottom: window.innerHeight * 0.35 + 30
         };
 
+    const source = this.currentFile;
+    const contextBlock = rect && !this.isPdf ? this.blocks.filter((block) => {
+      const box = block.el.getBoundingClientRect();
+      return box.top <= rect.top + rect.height / 2 && box.bottom >= rect.top + rect.height / 2;
+    }).sort((a, b) => a.height * a.width - b.height * b.width)[0] : null;
+    const rawContext = contextBlock?.el.textContent?.replace(/\s+/g, " ").trim() ?? "";
+    const queryOffset = rawContext.toLowerCase().indexOf(value.toLowerCase());
+    const contextStart = Math.max(0, queryOffset - 180);
+    const context = rawContext.slice(contextStart, contextStart + 500);
     showLookupPopup({
       text: value,
       anchor,
       translateOnly: options.translateOnly,
-      onDetail: (query) => new LookupModal(this.app, query).open()
+      onDetail: (query) => new LookupModal(this.app, query).open(),
+      onCollect: source ? (result) => this.plugin.vocabulary.add(result, source, context) : undefined,
+      onClose: () => {
+        if (this.plugin.settings.returnToPenAfterLookup && this.lookupMode && this.currentFile === source) {
+          this.setLookupMode(false);
+        }
+      }
     });
   }
 
@@ -1596,6 +1764,7 @@ export class InkView extends FileView {
 
   private updateToolbar(): void {
     if (!this.toolbarEl) return;
+    this.toolbarEl.dataset.position = this.plugin.settings.toolbarPosition;
 
     this.toolbarEl.querySelectorAll<HTMLElement>("[data-tool]").forEach((el) => {
       el.toggleClass("is-active", el.dataset.tool === this.toolState.tool);

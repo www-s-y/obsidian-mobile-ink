@@ -18,11 +18,11 @@
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
-  overflow-x: hidden;
+  overflow-x: auto;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  touch-action: pan-y;
+  touch-action: pan-x pan-y;
   padding: 12px 0 200px;
   outline: none;
 }
@@ -34,6 +34,38 @@
   background: var(--background-primary);
 }
 
+.mia-save-state {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  z-index: 12;
+  min-height: 44px;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 16px;
+  box-shadow: none;
+}
+
+.mia-save-state[data-state="error"] {
+  color: var(--text-error);
+  border-color: var(--text-error);
+}
+
+.mia-save-state:focus-visible,
+.mia-popup button:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+
+.mia-status button {
+  pointer-events: auto;
+  min-height: 44px;
+  margin: 12px 6px 0;
+}
+
 /* While the Pencil is down, palm touches must not pan the page. */
 .mia-page.is-pen-active {
   touch-action: none;
@@ -42,7 +74,7 @@
 .mia-bg {
   position: relative;
   padding: 36px 44px 120px;
-  min-height: 100%;
+  min-height: 0;
   color: var(--text-normal);
   font-size: var(--font-text-size, 16px);
   line-height: var(--line-height-normal, 1.7);
@@ -210,8 +242,13 @@
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
   box-shadow: 0 10px 34px rgba(0, 0, 0, 0.18);
-  max-width: calc(100vw - 20px);
+  width: max-content;
+  max-width: calc(100% - 20px);
+  box-sizing: border-box;
 }
+
+.mia-toolbar[data-position="left"] { left: 10px; transform: none; }
+.mia-toolbar[data-position="right"] { left: auto; right: 10px; transform: none; }
 
 .mia-row {
   display: flex;
@@ -223,7 +260,7 @@
 }
 
 .mia-row-main {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 .mia-row-actions {
@@ -806,8 +843,8 @@ body.is-mobile .mia-lookup-result {
 
 .mia-popup-close {
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border: none;
   border-radius: 8px;
@@ -856,6 +893,7 @@ body.is-mobile .mia-lookup-result {
 
 .mia-popup-foot {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   justify-content: flex-end;
   padding: 6px 8px 8px;
@@ -863,7 +901,7 @@ body.is-mobile .mia-lookup-result {
 }
 
 .mia-popup-foot button {
-  min-height: 30px;
+  min-height: 44px;
   padding: 2px 12px;
   font-size: 12px;
 }

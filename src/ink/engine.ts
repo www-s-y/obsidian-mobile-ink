@@ -1,5 +1,5 @@
 import { PageMetrics, Point, Stroke, ToolState } from "../types";
-import { drawStroke, drawStrokeTail, hitStroke } from "./render";
+import { drawStroke, drawStrokeTail, hitStroke, strokeBounds } from "./render";
 import { TileLayer } from "./tiles";
 
 type EngineOptions = {
@@ -118,6 +118,8 @@ export class InkEngine {
     if (this.liveRaf) window.cancelAnimationFrame(this.liveRaf);
     if (this.scrollRaf) window.cancelAnimationFrame(this.scrollRaf);
     this.active = null;
+    this.options.liveCanvas.width = 1;
+    this.options.liveCanvas.height = 1;
   }
 
   /**
@@ -157,9 +159,11 @@ export class InkEngine {
   private updateLiveOffset(): void {
     const canvas = this.options.liveCanvas;
     canvas.style.top = `${this.options.scrollEl.scrollTop}px`;
+    canvas.style.left = `${this.options.scrollEl.scrollLeft}px`;
   }
 
   private onScroll = (): void => {
+    this.commitActive();
     this.updateLiveOffset();
     this.liveReset = true;
     this.scheduleLive();
@@ -253,24 +257,24 @@ export class InkEngine {
       return;
     }
 
-    if (this.active) {
-      this.appendPoint(event);
-      const stroke = this.active;
-      this.active = null;
-      this.releaseCapture(event.pointerId);
-      if (stroke.pts.length > 0) {
-        this.options.decorateStroke?.(stroke);
-        this.pushHistory();
-        this.strokes.push(stroke);
-        this.options.tiles.addStroke(stroke);
-        this.options.onChange();
-      }
-      this.liveReset = true;
-      this.scheduleLive();
-    } else {
-      this.releaseCapture(event.pointerId);
-    }
+    if (this.active) this.appendPoint(event);
+    this.commitActive();
   };
+
+  /** Commit a partial stroke before backgrounding, resizing or destroying a view. */
+  commitActive(): void {
+    const stroke = this.active;
+    if (!stroke) return;
+    this.active = null;
+    this.releaseCapture(this.activePointerId);
+    this.options.decorateStroke?.(stroke);
+    this.pushHistory();
+    this.strokes.push(stroke);
+    this.options.tiles.addStroke(stroke);
+    this.options.onChange();
+    this.liveReset = true;
+    this.scheduleLive();
+  }
 
   private onPointerCancel = (event: PointerEvent): void => {
     if (event.pointerId !== this.activePointerId) return;
@@ -338,19 +342,21 @@ export class InkEngine {
     const point = this.toPagePoint(event);
     const radius = this.tool.eraserRadius;
     let changed = false;
-    const next: Stroke[] = [];
+    const removed = new Set<Stroke>();
     let minY = Infinity;
     let maxY = -Infinity;
 
-    for (const stroke of this.strokes) {
+    const candidates = this.options.tiles.query({
+      left: point.x - radius, right: point.x + radius,
+      top: point.y - radius, bottom: point.y + radius
+    });
+    for (const stroke of candidates) {
       if (hitStroke(stroke, point.x, point.y, radius)) {
         changed = true;
-        for (const pt of stroke.pts) {
-          if (pt.y < minY) minY = pt.y;
-          if (pt.y > maxY) maxY = pt.y;
-        }
-      } else {
-        next.push(stroke);
+        removed.add(stroke);
+        const bounds = strokeBounds(stroke);
+        minY = Math.min(minY, bounds.top);
+        maxY = Math.max(maxY, bounds.bottom);
       }
     }
 
@@ -361,7 +367,7 @@ export class InkEngine {
       this.erasePushedHistory = true;
     }
 
-    this.strokes = next;
+    this.strokes = this.strokes.filter((stroke) => !removed.has(stroke));
     const pad = radius + 24;
     this.options.tiles.redrawRange(minY - pad, maxY + pad);
     this.options.onChange();

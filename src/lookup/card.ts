@@ -1,4 +1,5 @@
 import { Notice } from "obsidian";
+import { checkSignal } from "./cache";
 import {
   DictEntry,
   LookupError,
@@ -23,49 +24,27 @@ export type LookupResult = {
 /** Dictionary entry plus a Chinese gloss; never throws for partial failures. */
 export async function lookupWordResult(
   text: string,
-  onUpdate?: (result: LookupResult) => void
+  onUpdate?: (result: LookupResult) => void,
+  signal?: AbortSignal
 ): Promise<LookupResult> {
-  const query = text.trim();
-  const [entry, translation] = await Promise.allSettled([
-    lookupDictionary(query),
-    translateText(query, "en", "zh-CN")
-  ]);
-
-  const result: LookupResult = {
-    query,
-    kind: "word",
-    directionLabel: "英 → 中",
-    entry: entry.status === "fulfilled" ? entry.value : null,
-    translation: translation.status === "fulfilled" ? translation.value : null,
-    dictError: entry.status === "rejected" ? entry.reason : null,
-    translationError: translation.status === "rejected" ? translation.reason : null
-  };
-
-  if (result.entry && onUpdate) {
-    onUpdate(result);
-    await translateDefinitions(result.entry);
-    onUpdate(result);
-  } else if (result.entry) {
-    await translateDefinitions(result.entry);
-  }
-
-  return result;
+  return lookupWordStreaming(text, onUpdate ?? (() => {}), signal);
 }
 
 /**
  * Same as lookupWordResult but reports partial results, so the card can show the
  * dictionary entry without waiting for the usually slower machine translation.
  */
-export function lookupWordStreaming(
+export async function lookupWordStreaming(
   text: string,
-  onUpdate: (result: LookupResult) => void
+  onUpdate: (result: LookupResult) => void,
+  signal?: AbortSignal
 ): Promise<LookupResult> {
+  checkSignal(signal);
   const query = text.trim();
   let entry: DictEntry | null = null;
   let translation: string | null = null;
   let dictError: unknown = null;
   let translationError: unknown = null;
-  let pending = 2;
 
   const snapshot = (): LookupResult => ({
     query,
@@ -77,46 +56,46 @@ export function lookupWordStreaming(
     translationError
   });
 
-  return new Promise((resolve) => {
-    const finish = (): void => {
-      pending -= 1;
-      if (pending === 0) resolve(snapshot());
-    };
-
-    lookupDictionary(query)
+  const emit = (): void => {
+    if (!signal?.aborted) onUpdate(snapshot());
+  };
+  await Promise.all([
+    lookupDictionary(query, signal)
       .then(async (value) => {
         entry = value;
         dictError = null;
-        if (entry || translation) onUpdate(snapshot());
+        emit();
         if (entry) {
-          await translateDefinitions(entry);
-          onUpdate(snapshot());
+          await translateDefinitions(entry, 10, signal);
+          emit();
         }
       })
       .catch((error) => {
         dictError = error;
-      })
-      .then(finish);
+      }),
 
-    translateText(query, "en", "zh-CN")
+    translateText(query, "en", "zh-CN", signal)
       .then((value) => {
         translation = value;
         translationError = null;
-        if (entry || translation) onUpdate(snapshot());
+        emit();
       })
       .catch((error) => {
         translationError = error;
       })
-      .then(finish);
-  });
+  ]);
+  checkSignal(signal);
+  const result = snapshot();
+  onUpdate(result);
+  return result;
 }
 
 /** Sentence / phrase translation; errors are reported through the result. */
-export async function translateResult(text: string): Promise<LookupResult> {
+export async function translateResult(text: string, signal?: AbortSignal): Promise<LookupResult> {
   const query = text.trim();
   const direction = detectDirection(query);
   try {
-    const translation = await translateText(query, direction.from, direction.to);
+    const translation = await translateText(query, direction.from, direction.to, signal);
     return {
       query,
       kind: "sentence",
@@ -127,6 +106,7 @@ export async function translateResult(text: string): Promise<LookupResult> {
       translationError: null
     };
   } catch (error) {
+    checkSignal(signal);
     return {
       query,
       kind: "sentence",

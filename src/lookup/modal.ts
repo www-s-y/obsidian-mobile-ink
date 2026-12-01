@@ -10,6 +10,8 @@ export class LookupModal extends Modal {
   private busy = false;
   private initialText: string;
   private hint: string;
+  private controller: AbortController | null = null;
+  private closed = false;
 
   constructor(app: App, initialText = "", hint = "") {
     super(app);
@@ -18,6 +20,7 @@ export class LookupModal extends Modal {
   }
 
   onOpen(): void {
+    this.closed = false;
     this.modalEl.addClass("mia-lookup-modal");
     this.titleEl.setText("查词 / 翻译");
 
@@ -70,6 +73,8 @@ export class LookupModal extends Modal {
   }
 
   onClose(): void {
+    this.closed = true;
+    this.controller?.abort();
     this.contentEl.empty();
   }
 
@@ -128,15 +133,18 @@ export class LookupModal extends Modal {
     }
 
     this.setBusy(true);
+    this.controller?.abort();
+    const controller = new AbortController();
+    this.controller = controller;
     this.loading("查询中…");
 
     try {
-      const result = await lookupWordResult(text, (partial) => this.render(partial));
+      const result = await lookupWordResult(text, (partial) => this.render(partial), controller.signal);
       this.render(result);
     } catch (error) {
-      this.renderError(error);
+      if (!controller.signal.aborted) this.renderError(error);
     } finally {
-      this.setBusy(false);
+      if (!this.closed) this.setBusy(false);
     }
   }
 
@@ -154,17 +162,23 @@ export class LookupModal extends Modal {
 
     const direction = detectDirection(text);
     this.setBusy(true);
+    this.controller?.abort();
+    const controller = new AbortController();
+    this.controller = controller;
     this.loading("翻译中…");
 
     try {
-      const result = await translateResult(text);
+      const result = await translateResult(text, controller.signal);
       this.render({ ...result, directionLabel: direction.label });
+    } catch (error) {
+      if (!controller.signal.aborted) this.renderError(error);
     } finally {
-      this.setBusy(false);
+      if (!this.closed) this.setBusy(false);
     }
   }
 
   private render(result: Parameters<typeof renderLookupResult>[1]): void {
+    if (this.closed) return;
     renderLookupResult(this.resultEl, result);
   }
 

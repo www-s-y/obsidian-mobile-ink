@@ -21,6 +21,16 @@ export type MdAnchor = {
   quote?: string;
   /** block tag name, narrows the text fallback */
   tag?: string;
+  text?: MdTextAnchor;
+};
+
+export type MdTextAnchor = {
+  exact: string;
+  prefix: string;
+  suffix: string;
+  offset: number;
+  dx: number;
+  dy: number;
 };
 
 export type Stroke = {
@@ -54,6 +64,7 @@ export type SerializedStroke = {
   w: number;
   p: number;
   a?: [string, string, number, number, string?, string?];
+  q?: MdTextAnchor;
   d: number[];
 };
 
@@ -66,6 +77,7 @@ export type InkFile = {
   pageTops?: number[];
   pageHeights?: number[];
   updatedAt: number;
+  mdLayout?: { fontSize: string; lineHeight: string; paddingX: number; paddingTop: number };
   strokes: SerializedStroke[];
 };
 

@@ -10,6 +10,8 @@ export type MobileInkSettings = {
   hasShownHint: boolean;
   enableLookup: boolean;
   toolbarCollapsed: boolean;
+  toolbarPosition: "left" | "center" | "right";
+  returnToPenAfterLookup: boolean;
 };
 
 export const DEFAULT_SETTINGS: MobileInkSettings = {
@@ -20,7 +22,9 @@ export const DEFAULT_SETTINGS: MobileInkSettings = {
   storageFolder: "Ink Annotations",
   hasShownHint: false,
   enableLookup: true,
-  toolbarCollapsed: false
+  toolbarCollapsed: false,
+  toolbarPosition: "center",
+  returnToPenAfterLookup: true
 };
 
 export class MobileInkSettingTab extends PluginSettingTab {
@@ -46,6 +50,26 @@ export class MobileInkSettingTab extends PluginSettingTab {
           this.plugin.applySettingsToViews();
         })
       );
+
+    new Setting(containerEl)
+      .setName("关闭查词卡片后继续书写")
+      .setDesc("关闭卡片或点回正文时自动回到原画笔。关闭此选项可连续点词查询。")
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.returnToPenAfterLookup)
+        .onChange(async (value) => {
+          this.plugin.settings.returnToPenAfterLookup = value;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName("工具栏位置")
+      .setDesc("选择顺手且不遮挡正文的位置，设置会自动记住。")
+      .addDropdown((dropdown) => dropdown.addOptions({ left: "左下", center: "底部居中", right: "右下" })
+        .setValue(this.plugin.settings.toolbarPosition).onChange(async (value) => {
+          if (value !== "left" && value !== "center" && value !== "right") return;
+          this.plugin.settings.toolbarPosition = value;
+          await this.plugin.saveSettings();
+          this.plugin.applySettingsToViews();
+        }));
 
     new Setting(containerEl)
       .setName("手指书写")

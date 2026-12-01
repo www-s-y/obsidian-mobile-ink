@@ -1,6 +1,6 @@
 import { Notice } from "obsidian";
 import { isDictionaryCandidate } from "./api";
-import { copyText, lookupWordStreaming, renderLookupResult, translateResult } from "./card";
+import { copyText, LookupResult, lookupWordStreaming, renderLookupResult, translateResult } from "./card";
 
 export type PopupAnchor = {
   left: number;
@@ -16,6 +16,7 @@ type PopupOptions = {
   translateOnly?: boolean;
   onDetail: (text: string) => void;
   onClose?: () => void;
+  onCollect?: (result: LookupResult) => Promise<void>;
 };
 
 const MARGIN = 10;
@@ -25,14 +26,12 @@ let popupEl: HTMLElement | null = null;
 let teardown: (() => void) | null = null;
 
 export function closeLookupPopup(): void {
-  if (teardown) {
-    teardown();
-    teardown = null;
-  }
-  if (popupEl) {
-    popupEl.remove();
-    popupEl = null;
-  }
+  const cleanup = teardown;
+  teardown = null;
+  const previous = popupEl;
+  popupEl = null;
+  previous?.remove();
+  cleanup?.();
 }
 
 export function isLookupPopupOpen(): boolean {
@@ -59,8 +58,25 @@ export function showLookupPopup(options: PopupOptions): void {
   body.createDiv({ cls: "mia-lookup-loading", text: "查询中…" });
 
   const foot = el.createDiv({ cls: "mia-popup-foot" });
+  const retryBtn = foot.createEl("button", { text: "重试" });
   const detailBtn = foot.createEl("button", { text: "详细" });
   const copyBtn = foot.createEl("button", { text: "复制" });
+  let latest: LookupResult | null = null;
+  const collectBtn = options.onCollect ? foot.createEl("button", { text: "收藏" }) : null;
+  if (collectBtn) {
+    collectBtn.disabled = true;
+    collectBtn.addEventListener("click", async () => {
+      if (!latest || !options.onCollect) return;
+      collectBtn.disabled = true;
+      try {
+        await options.onCollect(latest);
+        collectBtn.setText("已收藏");
+      } catch (error) {
+        collectBtn.disabled = false;
+        new Notice(`收藏失败：${String(error)}`);
+      }
+    });
+  }
   detailBtn.addEventListener("click", () => {
     options.onDetail(options.text);
     closeLookupPopup();
@@ -112,6 +128,7 @@ export function showLookupPopup(options: PopupOptions): void {
     closeLookupPopup();
   };
   const onResize = (): void => closeLookupPopup();
+  let controller = new AbortController();
 
   document.addEventListener("pointerdown", onDocPointerDown, true);
   document.addEventListener("keydown", onKeyDown, true);
@@ -119,6 +136,7 @@ export function showLookupPopup(options: PopupOptions): void {
   window.addEventListener("resize", onResize);
 
   teardown = () => {
+    controller.abort();
     document.removeEventListener("pointerdown", onDocPointerDown, true);
     document.removeEventListener("keydown", onKeyDown, true);
     document.removeEventListener("scroll", onScroll, true);
@@ -129,33 +147,41 @@ export function showLookupPopup(options: PopupOptions): void {
   const query = options.text.trim();
   const paint = (result: Parameters<typeof renderLookupResult>[1]): void => {
     if (!el.isConnected) return;
+    latest = result;
+    if (collectBtn && collectBtn.textContent !== "已收藏") {
+      collectBtn.disabled = !result.entry && !result.translation;
+    }
     renderLookupResult(body, result, true);
     place();
   };
 
-  if (!options.translateOnly && isDictionaryCandidate(query)) {
-    void lookupWordStreaming(query, paint).catch((error) => {
-      if (!el.isConnected) return;
-      body.empty();
-      body.createDiv({
-        cls: "mia-lookup-error",
-        text: error instanceof Error ? error.message : "查询失败"
-      });
-      place();
-    });
-  } else {
-    void translateResult(query)
-      .then(paint)
-      .catch((error) => {
-        if (!el.isConnected) return;
+  const run = (): void => {
+    controller.abort();
+    controller = new AbortController();
+    const signal = controller.signal;
+    latest = null;
+    retryBtn.disabled = true;
+    if (collectBtn) collectBtn.disabled = true;
+    body.empty();
+    body.createDiv({ cls: "mia-lookup-loading", text: "查询中…" });
+    const update = (result: LookupResult): void => { if (!signal.aborted) paint(result); };
+    const request = !options.translateOnly && isDictionaryCandidate(query)
+      ? lookupWordStreaming(query, update, signal)
+      : translateResult(query, signal).then((result) => { update(result); return result; });
+    void request.catch((error) => {
+        if (signal.aborted || !el.isConnected) return;
         body.empty();
         body.createDiv({
           cls: "mia-lookup-error",
           text: error instanceof Error ? error.message : "查询失败"
         });
         place();
+      }).finally(() => {
+        if (!signal.aborted && el.isConnected) retryBtn.disabled = false;
       });
-  }
+  };
+  retryBtn.addEventListener("click", run);
+  run();
 }
 
 function shorten(text: string): string {

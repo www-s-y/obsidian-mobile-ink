@@ -1,3 +1,5 @@
+import { abortLookup, checkSignal, LookupCache, LookupRequests } from "./cache";
+
 export type DictDefinition = {
   definition: string;
   example?: string;
@@ -40,8 +42,10 @@ const MM_URL = "https://api.mymemory.translated.net/get";
 const MAX_CHUNK = 480;
 const REQUEST_TIMEOUT = 12000;
 
-const dictCache = new Map<string, DictEntry | null>();
-const translationCache = new Map<string, string>();
+const dictCache = new LookupCache<DictEntry | null>();
+const translationCache = new LookupCache<string>();
+const dictRequests = new LookupRequests<DictEntry>();
+const translationRequests = new LookupRequests<string>();
 
 export function isDictionaryCandidate(text: string): boolean {
   const value = text.trim();
@@ -57,48 +61,71 @@ export function detectDirection(text: string): Direction {
     : { from: "en", to: "zh-CN", label: "英 → 中" };
 }
 
-/** Split by characters, preferring sentence/space boundaries. Never drops characters. */
+/** MyMemory limits decoded query text by UTF-8 bytes, not JavaScript characters. */
 export function splitText(text: string, max = MAX_CHUNK): string[] {
-  if (text.length <= max) return text ? [text] : [];
+  if (max < 4) throw new RangeError("The chunk budget must fit a UTF-8 code point.");
+  const encoder = new TextEncoder();
   const chunks: string[] = [];
-  let rest = text;
-
-  while (rest.length > max) {
-    const window = rest.slice(0, max);
-    const breakIndex = Math.max(
-      window.lastIndexOf("。"),
-      window.lastIndexOf("！"),
-      window.lastIndexOf("？"),
-      window.lastIndexOf("."),
-      window.lastIndexOf("!"),
-      window.lastIndexOf("?"),
-      window.lastIndexOf("\n"),
-      window.lastIndexOf(" ")
-    );
-    const cut = breakIndex > max - 100 ? breakIndex + 1 : max;
-    chunks.push(rest.slice(0, cut));
-    rest = rest.slice(cut);
+  let start = 0;
+  while (start < text.length) {
+    let end = start;
+    let bytes = 0;
+    let boundary = start;
+    let boundaryBytes = 0;
+    while (end < text.length) {
+      const point = text.codePointAt(end)!;
+      const char = String.fromCodePoint(point);
+      const size = encoder.encode(char).length;
+      if (bytes + size > max) break;
+      bytes += size;
+      end += char.length;
+      if (/[。！？.!?\s]/.test(char)) {
+        boundary = end;
+        boundaryBytes = bytes;
+      }
+    }
+    if (end < text.length && boundary > start && boundaryBytes >= max * 0.7) {
+      end = boundary;
+    }
+    chunks.push(text.slice(start, end));
+    start = end;
   }
-
-  if (rest) chunks.push(rest);
   return chunks;
 }
 
-async function fetchWithTimeout(url: string, timeout = REQUEST_TIMEOUT): Promise<Response> {
+async function fetchJson(url: string, signal?: AbortSignal): Promise<{ response: Response; data: any }> {
+  checkSignal(signal);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const abort = (): void => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, REQUEST_TIMEOUT);
   try {
-    return await fetch(url, {
+    const response = await fetch(url, {
       signal: controller.signal,
       headers: { Accept: "application/json" }
     });
+    if (response.status === 429) throw new LookupError("quota", "查询过于频繁，请稍后再试。");
+    if (response.status === 404) return { response, data: null };
+    if (!response.ok) throw new LookupError("service", `服务返回 ${response.status}。`);
+    let data: any;
+    try {
+      data = await response.json();
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      throw new LookupError("service", "服务返回的数据无法解析。");
+    }
+    checkSignal(signal);
+    return { response, data };
   } catch (error) {
+    if (signal?.aborted) throw abortLookup();
+    if (error instanceof LookupError) throw error;
     if ((error as { name?: string } | null)?.name === "AbortError") {
       throw new LookupError("network", "请求超时，请检查网络。");
     }
     throw new LookupError("network", "网络不可用，请检查连接。");
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 
@@ -115,28 +142,25 @@ function decodeEntities(value: string): string {
     .replace(/&nbsp;/g, " ");
 }
 
-export async function lookupDictionary(word: string): Promise<DictEntry> {
+export async function lookupDictionary(word: string, signal?: AbortSignal): Promise<DictEntry> {
+  checkSignal(signal);
   const key = word.trim().toLowerCase();
-  if (dictCache.has(key)) {
-    const cached = dictCache.get(key);
-    if (cached) return cached;
+  const cached = dictCache.get(key);
+  if (cached) {
+    if (cached.value) return cached.value;
     throw new LookupError("not-found", "词典未收录这个词。");
   }
+  return dictRequests.run(key, (sharedSignal) => requestDictionary(key, sharedSignal), signal);
+}
 
-  const response = await fetchWithTimeout(`${DICT_URL}${encodeURIComponent(key)}`);
+async function requestDictionary(key: string, signal: AbortSignal): Promise<DictEntry> {
+  const { response, data } = await fetchJson(`${DICT_URL}${encodeURIComponent(key)}`, signal);
   if (response.status === 404) {
     dictCache.set(key, null);
     throw new LookupError("not-found", "词典未收录这个词。");
   }
   if (!response.ok) {
     throw new LookupError("service", `词典服务返回 ${response.status}。`);
-  }
-
-  let data: any;
-  try {
-    data = await response.json();
-  } catch {
-    throw new LookupError("service", "词典返回的数据无法解析。");
   }
 
   const entry = Array.isArray(data) ? data[0] : null;
@@ -172,7 +196,7 @@ export async function lookupDictionary(word: string): Promise<DictEntry> {
     : [];
 
   const result: DictEntry = {
-    word: typeof entry.word === "string" && entry.word ? entry.word : word.trim(),
+    word: typeof entry.word === "string" && entry.word ? entry.word : key,
     phonetic,
     audio,
     meanings
@@ -186,7 +210,8 @@ export async function lookupDictionary(word: string): Promise<DictEntry> {
  * All definitions of one word are numbered and sent in a single request (in
  * chunks of ~420 chars), so a word costs one extra request instead of ten.
  */
-export async function translateDefinitions(entry: DictEntry, limit = 10): Promise<void> {
+export async function translateDefinitions(entry: DictEntry, limit = 10, signal?: AbortSignal): Promise<void> {
+  checkSignal(signal);
   const pending: DictDefinition[] = [];
   for (const meaning of entry.meanings) {
     for (const definition of meaning.definitions) {
@@ -217,8 +242,9 @@ export async function translateDefinitions(entry: DictEntry, limit = 10): Promis
     const source = chunk.map((item, index) => `${index + 1}. ${item.definition}`).join("\n");
     let translated = "";
     try {
-      translated = await translateText(source, "en", "zh-CN");
-    } catch {
+      translated = await translateText(source, "en", "zh-CN", signal);
+    } catch (error) {
+      checkSignal(signal);
       continue;
     }
 
@@ -257,30 +283,29 @@ export function partOfSpeechZh(pos: string): string {
   return POS_ZH[pos.toLowerCase()] ?? "";
 }
 
-export async function translateText(text: string, from: string, to: string): Promise<string> {
+export async function translateText(text: string, from: string, to: string, signal?: AbortSignal): Promise<string> {
+  checkSignal(signal);
   const source = text.trim();
   if (!source) throw new LookupError("empty", "没有可翻译的内容。");
 
   const cacheKey = `${from}|${to}|${source}`;
   const cached = translationCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) return cached.value;
 
+  return translationRequests.run(cacheKey, async (sharedSignal) => {
+    const result = await requestTranslation(source, from, to, sharedSignal);
+    translationCache.set(cacheKey, result);
+    return result;
+  }, signal);
+}
+
+async function requestTranslation(source: string, from: string, to: string, signal: AbortSignal): Promise<string> {
   const chunks = splitText(source, MAX_CHUNK);
   const parts: string[] = [];
 
   for (const chunk of chunks) {
     const url = `${MM_URL}?q=${encodeURIComponent(chunk)}&langpair=${encodeURIComponent(`${from}|${to}`)}`;
-    const response = await fetchWithTimeout(url);
-
-    let data: any = null;
-    try {
-      data = await response.json();
-    } catch {
-      if (response.status === 429) {
-        throw new LookupError("quota", "翻译服务请求过于频繁，请稍后再试。");
-      }
-      throw new LookupError("service", "翻译服务暂时不可用。");
-    }
+    const { data } = await fetchJson(url, signal);
 
     const status = Number(data?.responseStatus ?? 0);
     const details = String(data?.responseDetails ?? "");
@@ -306,13 +331,9 @@ export async function translateText(text: string, from: string, to: string): Pro
     }
 
     parts.push(decodeEntities(translated));
-    if (chunks.length > 1) {
-      await new Promise((resolve) => setTimeout(resolve, 120));
-    }
   }
 
   const result = parts.join(from === "en" ? " " : "");
-  translationCache.set(cacheKey, result);
   return result;
 }
 

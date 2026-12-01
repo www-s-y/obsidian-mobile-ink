@@ -18,6 +18,8 @@ export class TileLayer {
   private metrics: PageMetrics = { width: 0, height: 0 };
   private zoom = 1;
   private bboxCache = new WeakMap<Stroke, Bounds>();
+  private indexedStrokes: Stroke[] | null = null;
+  private strokeTiles = new Map<number, Set<Stroke>>();
 
   constructor(
     private readonly container: HTMLElement,
@@ -55,6 +57,41 @@ export class TileLayer {
     return bounds;
   }
 
+  private indexStroke(stroke: Stroke): void {
+    const bounds = this.boundsOf(stroke);
+    const first = Math.max(0, Math.floor(bounds.top / TILE_HEIGHT));
+    const last = Math.max(first, Math.floor(bounds.bottom / TILE_HEIGHT));
+    for (let i = first; i <= last; i++) {
+      let bucket = this.strokeTiles.get(i);
+      if (!bucket) {
+        bucket = new Set();
+        this.strokeTiles.set(i, bucket);
+      }
+      bucket.add(stroke);
+    }
+  }
+
+  private syncIndex(): void {
+    const strokes = this.getStrokes();
+    if (strokes === this.indexedStrokes) return;
+    this.strokeTiles.clear();
+    this.indexedStrokes = strokes;
+    for (const stroke of strokes) this.indexStroke(stroke);
+  }
+
+  query(bounds: Bounds): Set<Stroke> {
+    this.syncIndex();
+    const result = new Set<Stroke>();
+    const first = Math.max(0, Math.floor(bounds.top / TILE_HEIGHT));
+    const last = Math.max(first, Math.floor(bounds.bottom / TILE_HEIGHT));
+    for (let i = first; i <= last; i++) {
+      for (const stroke of this.strokeTiles.get(i) ?? []) {
+        if (boundsIntersect(this.boundsOf(stroke), bounds)) result.add(stroke);
+      }
+    }
+    return result;
+  }
+
   private createTile(index: number): Tile | null {
     const top = index * TILE_HEIGHT;
     if (top >= this.metrics.height) return null;
@@ -85,6 +122,7 @@ export class TileLayer {
   }
 
   private paintTile(tile: Tile): void {
+    this.syncIndex();
     const ctx = tile.ctx;
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -98,7 +136,7 @@ export class TileLayer {
       bottom: tile.top + tile.height
     };
 
-    for (const stroke of this.getStrokes()) {
+    for (const stroke of this.strokeTiles.get(tile.index) ?? []) {
       if (boundsIntersect(this.boundsOf(stroke), range)) {
         drawStroke(ctx, stroke);
       }
@@ -134,6 +172,8 @@ export class TileLayer {
   }
 
   addStroke(stroke: Stroke): void {
+    this.syncIndex();
+    this.indexStroke(stroke);
     const bounds = this.boundsOf(stroke);
     for (const tile of this.tiles.values()) {
       const range: Bounds = {
@@ -162,6 +202,11 @@ export class TileLayer {
     }
   }
 
+  invalidateGeometry(): void {
+    this.bboxCache = new WeakMap();
+    this.indexedStrokes = null;
+  }
+
   rebuild(): void {
     for (const tile of Array.from(this.tiles.values())) {
       this.releaseTile(tile);
@@ -171,5 +216,7 @@ export class TileLayer {
 
   destroy(): void {
     this.rebuild();
+    this.strokeTiles.clear();
+    this.indexedStrokes = null;
   }
 }
